@@ -63,3 +63,17 @@ MIRA is currently a research prototype, not a validated trading edge or institut
 ## $50/month workflow preview
 
 The month-to-month personal research workflow is described in [pilot.html](pilot.html), with the internal offer and monthly handoff outline in [MONTHLY_OFFER.md](MONTHLY_OFFER.md) and a source-linked example at [sample-brief.html](sample-brief.html). It costs $50/month and currently relies on a human-reviewed monthly handoff; the page does not process or automatically renew payments. The workflow is for research organization, not a validated prediction or investment-advice service. News and market data are included only if their terms allow the intended use.
+
+## Accounts, private workspaces, and owner controls
+
+The app has one shared deployment and one shared market/model view. That is intentional for common prices, source evidence, and model output. Theses and portfolio holdings are personal: the API now verifies the Supabase Auth access token and uses the verified user ID as the storage partition. A random browser header is no longer accepted as identity. A signed-in user can explicitly import the old random-ID browser workspace from that same browser. Signing out clears personal form contents from the page.
+
+Configure these Render environment variables:
+
+- `SUPABASE_URL` — the Supabase project URL.
+- `SUPABASE_SERVICE_ROLE_KEY` (or the existing `SUPABASE_SECRET_KEY`) — server-only key used by the private Storage snapshot backup and a narrow server-side Auth relay. Sign-up, sign-in, token refresh, sign-out, and access-token verification pass through the server; the key is never returned to the browser. Keep it only in the hosting secret store.
+- `MIRA_ADMIN_TOKEN` — a long random secret required to run shared model training or other owner-only writes remotely. Do not share it with customers or place it in source control. The page asks for it when an owner-only action is attempted and keeps it in that browser tab's session storage.
+
+Enable Supabase email/password Auth for the project and set its email confirmation, password, redirect, and signup settings before inviting users. The account banner reports when durable Storage backup is not configured. Supabase Auth alone does not make the current SQLite snapshot a Postgres database with RLS: personal records are isolated by the server after token verification. Before institutional/customer launch, move those tables to Supabase Postgres with `user_id` policies using `auth.uid()`, and have the access-control and privacy design reviewed.
+
+Shared learning events and model files remain global. Only the owner can update shared models or run the agent, which uses shared in-memory state and logs questions. The news/filing training challenger and any provider-data label storage must remain disabled unless written Finnhub/Alpaca permissions cover training, derived labels, retention, and the intended commercial use. On 6 December 2026 those rights were still unconfirmed; computing more cannot replace those rights or prove an edge.

@@ -2437,7 +2437,10 @@ def _supabase_storage_request(method, object_path, data=None):
         raise RuntimeError("Supabase persistence is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in the hosting environment.")
     from urllib.parse import quote
     url=SUPABASE_URL+"/storage/v1/object/"+SUPABASE_BUCKET+"/"+quote(object_path, safe="/")
-    headers={"apikey":SUPABASE_SECRET_KEY,"Authorization":"Bearer "+SUPABASE_SECRET_KEY,"Content-Type":"application/octet-stream"}
+    headers={"apikey":SUPABASE_SECRET_KEY,"Content-Type":"application/octet-stream"}
+    # New sb_secret_* keys belong only in apikey; legacy service_role JWTs also use Bearer.
+    if not SUPABASE_SECRET_KEY.startswith("sb_secret_"):
+        headers["Authorization"]="Bearer "+SUPABASE_SECRET_KEY
     if method.upper()=="POST": headers["x-upsert"]="true"
     req=Request(url,data=data,headers=headers,method=method.upper())
     try:
@@ -2898,10 +2901,69 @@ def learning_status_payload():
 
 
 def _workspace(handler):
-    raw=(handler.headers.get("X-MIRA-Workspace") or "").strip()
-    if not re.fullmatch(r"[A-Fa-f0-9-]{32,36}",raw):
-        raise ValueError("A browser workspace ID is required.")
-    return hashlib.sha256(raw.encode()).hexdigest()
+    """Use a verified Supabase Auth user ID; browser-supplied workspace IDs are not identity."""
+    if not (SUPABASE_URL and SUPABASE_SECRET_KEY):
+        # Keep desktop/local use available without weakening the public hosted service.
+        # Only loopback traffic may use the legacy random browser workspace in this mode.
+        if not is_public_request(handler):
+            raw=(handler.headers.get("X-MIRA-Workspace") or "").strip()
+            if re.fullmatch(r"[A-Fa-f0-9-]{32,36}",raw): return hashlib.sha256(raw.encode()).hexdigest()
+        raise MiraAuthError("User accounts are not configured. Set SUPABASE_URL and the server-only SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_SECRET_KEY).",503)
+    header=(handler.headers.get("Authorization") or "").strip()
+    match=re.fullmatch(r"Bearer\s+([A-Za-z0-9._~-]{20,10000})",header,re.I)
+    if not match:
+        raise MiraAuthError("Sign in to access your private workspace.",401)
+    request=Request(SUPABASE_URL+"/auth/v1/user",headers={"apikey":SUPABASE_SECRET_KEY,"Authorization":"Bearer "+match.group(1),"Accept":"application/json"})
+    try:
+        with urlopen(request,timeout=6) as response: user=json.loads(response.read(65536))
+    except HTTPError as exc:
+        if exc.code in (400,401,403): raise MiraAuthError("Your sign-in expired. Sign in again.",401)
+        raise MiraAuthError("Supabase Auth could not verify this session right now.",503)
+    except Exception:
+        raise MiraAuthError("Supabase Auth could not be reached to verify this session.",503)
+    user_id=str((user or {}).get("id") or "")
+    if not re.fullmatch(r"[0-9a-fA-F-]{32,36}",user_id):
+        raise MiraAuthError("Supabase returned an invalid user identity.",401)
+    return user_id
+
+
+class MiraAuthError(PermissionError):
+    def __init__(self,message,status):
+        super().__init__(message); self.status=status
+
+
+def _supabase_auth_proxy(path,query,payload,authorization=""):
+    """Relay only public sign-up, password/refresh grants, email confirmation, and sign-out."""
+    if not (SUPABASE_URL and SUPABASE_SECRET_KEY):
+        raise MiraAuthError("Supabase Auth is not configured on this server.",503)
+    if path=="/api/auth/signup": endpoint="/auth/v1/signup"
+    elif path=="/api/auth/verify":
+        endpoint="/auth/v1/verify"
+        verify_type=str((payload or {}).get("type") or "")
+        token_hash=str((payload or {}).get("token_hash") or "")
+        if verify_type not in ("email","signup") or not token_hash or len(token_hash)>512:
+            raise MiraAuthError("Invalid email confirmation request.",400)
+        payload={"type":verify_type,"token_hash":token_hash}
+    elif path=="/api/auth/token" and query in ("grant_type=password","grant_type=refresh_token"):
+        endpoint="/auth/v1/token?"+query
+    elif path=="/api/auth/logout": endpoint="/auth/v1/logout"
+    else: raise MiraAuthError("Unsupported account operation.",404)
+    headers={"apikey":SUPABASE_SECRET_KEY,"Content-Type":"application/json","Accept":"application/json"}
+    if path=="/api/auth/logout":
+        match=re.fullmatch(r"Bearer\s+([A-Za-z0-9._~-]{20,10000})",(authorization or "").strip(),re.I)
+        if not match: raise MiraAuthError("Sign in before signing out.",401)
+        headers["Authorization"]="Bearer "+match.group(1)
+    request=Request(SUPABASE_URL+endpoint,data=json.dumps(payload or {}).encode("utf-8"),headers=headers,method="POST")
+    try:
+        with urlopen(request,timeout=10) as response:
+            result=json.loads(response.read(65536) or b"{}")
+            return response.status,result
+    except HTTPError as exc:
+        try: result=json.loads(exc.read(65536) or b"{}")
+        except Exception: result={"msg":"Supabase Auth rejected the account request."}
+        return exc.code,result
+    except Exception:
+        raise MiraAuthError("Supabase Auth could not be reached. Try again in a moment.",503)
 
 
 def _json_response(handler, payload, status=200):
@@ -3238,9 +3300,32 @@ def _save_thesis(workspace,payload):
     ident=str(payload.get("id") or __import__("uuid").uuid4()); now=datetime.now(timezone.utc).isoformat(timespec="seconds")
     db=intel_db()
     try:
+        existing=db.execute("SELECT 1 FROM theses WHERE id=? AND workspace=?",(ident,workspace)).fetchone()
+        count=db.execute("SELECT COUNT(*) FROM theses WHERE workspace=?",(workspace,)).fetchone()[0]
+        if not existing and count>=25: raise ValueError("This account has reached its 25 saved-thesis limit.")
         db.execute("INSERT INTO theses(id,workspace,symbol,title,thesis,assumptions,invalidation,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET symbol=excluded.symbol,title=excluded.title,thesis=excluded.thesis,assumptions=excluded.assumptions,invalidation=excluded.invalidation,updated_at=excluded.updated_at WHERE theses.workspace=excluded.workspace",(ident,workspace,symbol,title,thesis,json.dumps(assumptions),json.dumps(invalidation),now,now)); db.commit()
     finally: db.close()
     return {"saved":True,"id":ident,"updated_at":now}
+
+
+def _migrate_browser_workspace(user_id,legacy_id):
+    legacy_id=str(legacy_id or "").strip()
+    if not re.fullmatch(r"[A-Fa-f0-9-]{32,36}",legacy_id): raise ValueError("No valid older browser workspace was provided.")
+    old=hashlib.sha256(legacy_id.encode()).hexdigest()
+    if old==user_id: return {"migrated":True,"theses":0,"holdings":0}
+    db=intel_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        n_theses=db.execute("SELECT COUNT(*) FROM theses WHERE workspace=?",(old,)).fetchone()[0]
+        n_holdings=db.execute("SELECT COUNT(*) FROM portfolios WHERE workspace=?",(old,)).fetchone()[0]
+        db.execute("INSERT OR IGNORE INTO theses(id,workspace,symbol,title,thesis,assumptions,invalidation,created_at,updated_at) SELECT id,?,symbol,title,thesis,assumptions,invalidation,created_at,updated_at FROM theses WHERE workspace=?",(user_id,old))
+        db.execute("INSERT OR IGNORE INTO thesis_evidence(workspace,thesis_id,symbol,fetched_at,payload_json) SELECT ?,thesis_id,symbol,fetched_at,payload_json FROM thesis_evidence WHERE workspace=?",(user_id,old))
+        db.execute("INSERT INTO portfolios(workspace,symbol,quantity,updated_at) SELECT ?,symbol,quantity,updated_at FROM portfolios WHERE workspace=? ON CONFLICT(workspace,symbol) DO UPDATE SET quantity=excluded.quantity,updated_at=excluded.updated_at WHERE excluded.updated_at>portfolios.updated_at",(user_id,old))
+        db.execute("DELETE FROM thesis_evidence WHERE workspace=?",(old,)); db.execute("DELETE FROM theses WHERE workspace=?",(old,)); db.execute("DELETE FROM portfolios WHERE workspace=?",(old,)); db.commit()
+    except Exception:
+        db.rollback(); raise
+    finally: db.close()
+    return {"migrated":True,"theses":n_theses,"holdings":n_holdings}
 
 
 def _train_asset_model(symbol, asset_type, dates, closes):
@@ -3580,6 +3665,10 @@ class Handler(SimpleHTTPRequestHandler):
             body=json.dumps({"ok":True,"server_time":datetime.now(timezone.utc).isoformat(timespec="seconds"),"service":"MIRA API","persistence":{"provider":"supabase_storage_backup","configured":_SUPABASE_SYNC_STATUS["configured"],"restored":_SUPABASE_SYNC_STATUS["restored"],"last_backup":_SUPABASE_SYNC_STATUS["last_backup"],"error":_SUPABASE_SYNC_STATUS["error"]}}).encode()
             self.send_response(200);self.send_header("Content-Type","application/json; charset=utf-8");self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
             return
+        if path=="/api/auth/config":
+            body=json.dumps({"enabled":bool(SUPABASE_URL and SUPABASE_SECRET_KEY),"durable_storage":bool(_SUPABASE_SYNC_STATUS.get("configured")),"owner_controls_enabled":bool(ADMIN_TOKEN)}).encode()
+            self.send_response(200);self.send_header("Content-Type","application/json; charset=utf-8");self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+            return
         if path=="/api/universe":
             try: body=json.dumps(asset_universe_payload()).encode()
             except Exception as exc: body=json.dumps({"indices":[],"equities":[],"error":str(exc)[:160]}).encode()
@@ -3603,16 +3692,19 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if path=="/api/theses":
             try: _json_response(self,_workspace_theses(_workspace(self)))
+            except MiraAuthError as exc: _json_response(self,{"error":str(exc)},exc.status)
             except Exception as exc: _json_response(self,{"error":str(exc)[:180]},400)
             return
         if path=="/api/thesis-evidence":
             try:
                 q=dict(p.split("=",1) for p in urlsplit(self.path).query.split("&") if "=" in p)
                 _json_response(self,_thesis_evidence(_workspace(self),str(q.get("symbol","")).upper()))
+            except MiraAuthError as exc: _json_response(self,{"error":str(exc)},exc.status)
             except Exception as exc: _json_response(self,{"error":str(exc)[:180]},400)
             return
         if path=="/api/portfolio":
             try: _json_response(self,_portfolio_payload(_workspace(self)))
+            except MiraAuthError as exc: _json_response(self,{"error":str(exc)},exc.status)
             except Exception as exc: _json_response(self,{"error":str(exc)[:180]},400)
             return
         if path=="/api/governance":
@@ -3653,18 +3745,28 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         global MARKET_API_KEY, MARKET_API_SECRET, MARKET_CACHE
         try:
+            code=200
             length=int(self.headers.get("Content-Length","0"))
             if length>(20000 if is_public_request(self) else 8000000): raise PermissionError("Request too large.")
             payload=json.loads(self.rfile.read(length))
             path=urlsplit(self.path).path
             if is_public_request(self):
-                # Workspace records are isolated by a random browser workspace ID; credentials and model training remain owner-only.
-                if path not in ("/api/agent","/api/theses","/api/portfolio","/api/model/train"):
-                    raise PermissionError("This control is only available on the owner's own computer.")
-                if path=="/api/agent" and not chat_rate_ok(self): raise PermissionError("Too many questions in a minute; please wait a little and ask again.")
+                # Only shared read-only APIs and authenticated personal-workspace actions are public.
+                # Shared model, provider-key, and paper-trading writes remain owner-only.
+                if path not in ("/api/theses","/api/portfolio","/api/workspace/migrate","/api/auth/signup","/api/auth/token","/api/auth/verify","/api/auth/logout"):
+                    if path in ("/api/agent","/api/model/train","/api/nasdaq","/api/brain","/api/train","/api/scan","/api/market-data/config","/api/paper-trade/toggle","/api/paper-trade/config","/api/overnight","/api/target","/api/paper-trade/sync") and not ADMIN_TOKEN:
+                        raise PermissionError("Owner controls are disabled on this deployment. Set MIRA_ADMIN_TOKEN in the hosting environment before using them remotely.")
+                    raise PermissionError("This control is owner-only. Enter the configured MIRA_ADMIN_TOKEN to use it remotely.")
                 if path in ("/api/theses","/api/portfolio") and not rate_ok(self,"workspace-write",20): raise PermissionError("Workspace write limit reached. Please wait a minute.")
-                if path=="/api/model/train" and not rate_ok(self,"model-train",1): raise PermissionError("Model training is limited to one run per visitor per minute.")
-            if path=="/api/theses":
+                if path=="/api/workspace/migrate" and not rate_ok(self,"workspace-migrate",2): raise PermissionError("Workspace import is rate limited; try again later.")
+                auth_limits={"/api/auth/signup":("auth-signup",5),"/api/auth/token":("auth-token",12),"/api/auth/verify":("auth-verify",5),"/api/auth/logout":("auth-logout",10)}
+                if path in auth_limits:
+                    bucket,limit=auth_limits[path]
+                    if not rate_ok(self,bucket,limit): raise PermissionError("Too many account requests. Wait a minute and try again.")
+            if path in ("/api/auth/signup","/api/auth/token","/api/auth/verify","/api/auth/logout"):
+                code,result=_supabase_auth_proxy(path,urlsplit(self.path).query,payload,self.headers.get("Authorization",""))
+            elif path=="/api/workspace/migrate": result=_migrate_browser_workspace(_workspace(self),payload.get("workspace_id"))
+            elif path=="/api/theses":
                 ws=_workspace(self)
                 if payload.get("delete_id"):
                     db=intel_db()
@@ -3737,7 +3839,9 @@ class Handler(SimpleHTTPRequestHandler):
             elif path=="/api/target": result=target_set(payload.get("pct"),payload.get("by_date",""),payload.get("note",""))
             elif path=="/api/paper-trade/sync": result=paper_sync_to_verdict()
             else: self.send_error(404); return
-            body=json.dumps(result).encode(); code=200
+            body=json.dumps(result).encode()
+        except MiraAuthError as exc:
+            body=json.dumps({"error":str(exc)}).encode(); code=exc.status
         except PermissionError as exc:
             # Blocked owner-only action from a public visitor: tell that visitor, but never touch the shared live-status seen by everyone.
             body=json.dumps({"error":str(exc)}).encode(); code=403
