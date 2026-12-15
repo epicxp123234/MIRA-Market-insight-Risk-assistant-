@@ -1094,6 +1094,10 @@ def autopilot_once():
         AUTOPILOT["note"]="Logged the %s call (%s) for %s."%(v.get("brain_verdict") or v.get("verdict"),v.get("confidence"),v.get("as_of"))
         try: paper_sync_to_verdict(v)
         except Exception as exc: AUTOPILOT["note"]+=" Paper-trade sync problem: "+str(exc)[:100]
+    try: pool_autopilot()
+    except Exception as exc: AUTOPILOT["note"]=(AUTOPILOT.get("note","")+" Pooled-model scheduler: "+str(exc)[:80]).strip()
+    try: learn_backup_all()
+    except Exception: pass
     AUTOPILOT["last_run"]=datetime.now().isoformat(timespec="seconds")
 
 def price_updater_loop():
@@ -2327,7 +2331,7 @@ def _fred_series_all(series_id, days):
 def asset_chart_payload(symbol, asset_type="equity", days=180):
     symbol=str(symbol or "").upper().strip()
     if not re.fullmatch(r"[A-Z0-9.-]{1,12}",symbol): raise ValueError("Invalid ticker symbol.")
-    days=min((30,90,180,365,500,750,1000),key=lambda k:abs(k-int(days)))
+    days=min((30,90,180,365,500,750,1000,2520),key=lambda k:abs(k-int(days)))
     cache_key=(symbol,asset_type,days)
     cached=ASSET_CHART_CACHE.get(cache_key)
     if cached and time.time()-cached[0]<45: return dict(cached[1])
@@ -2345,12 +2349,18 @@ def asset_chart_payload(symbol, asset_type="equity", days=180):
         # The broker's asset-directory endpoint can be empty or unavailable even when its
         # market-data endpoint can serve a valid symbol. Query the requested ticker directly;
         # the provider response is the authority on whether this symbol/feed is available.
-        start=(datetime.now(timezone.utc)-timedelta(days=max(730,days*2))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lookback_days=max(3650,days*2) if days>=1000 else max(730,days*2)
+        start=(datetime.now(timezone.utc)-timedelta(days=lookback_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
         base="https://data.alpaca.markets/v2/stocks/"+symbol+"/bars?"
         headers={"APCA-API-KEY-ID":MARKET_API_KEY,"APCA-API-SECRET-KEY":MARKET_API_SECRET,"Accept":"application/json"}
-        req=Request(base+"timeframe=1Day&adjustment=all&feed=iex&sort=asc&limit=1000&start="+start,headers=headers)
-        with urlopen(req,timeout=20) as response: raw=json.loads(response.read())
-        bars=raw.get("bars") or []
+        bars=[]
+        page_token=None
+        for _ in range(5):
+            url=base+"timeframe=1Day&adjustment=all&feed=iex&sort=asc&limit=10000&start="+start+(("&page_token="+page_token) if page_token else "")
+            with urlopen(Request(url,headers=headers),timeout=20) as response: raw=json.loads(response.read())
+            bars.extend(raw.get("bars") or [])
+            page_token=raw.get("next_page_token")
+            if not page_token: break
         candles=[]
         for b in bars:
             try:
@@ -2386,27 +2396,28 @@ def asset_chart_payload(symbol, asset_type="equity", days=180):
     else:
         am=_asset_model(symbol)
         latest_run=_latest_asset_run(symbol) if am is None else None
-        probability=_asset_model_probability(am,dates,closes) if am else None
+        probability=_asset_model_probability(am,dates,closes,symbol) if am else None
         if am and probability is not None and am.get("status")=="champion":
             try: _record_asset_prediction(symbol,dates,closes,am,probability)
             except Exception: pass
             threshold=float(am.get("threshold",.5)); alarm=probability>=threshold
-            verdict={"verdict":"HOLD" if alarm else "NO CALL","confidence":"Calibrated risk estimate" if am.get("holdout",{}).get("brier") is not None else "Unverified","interim":False,"decision_status":"DOWNSIDE_RISK_ALARM" if alarm else "RISK_BELOW_THRESHOLD_NO_DIRECTIONAL_CALL","risk_score":probability,"alarm_level":threshold,"risk_alarm_active":alarm,"decision_reason":"Symbol-specific 21-session downside-risk estimate. This estimates an 8% drawdown event, not price direction or expected return.","model_version":am.get("version"),"model_scope":"Symbol-specific logistic risk model; validation and holdout details available in governance."}
-            model_scope="Symbol-specific 21-session downside-risk model; not a directional forecast."
+            verdict={"verdict":"HOLD" if alarm else "NO CALL","confidence":"Calibrated risk estimate" if am.get("holdout",{}).get("brier") is not None else "Unverified","interim":False,"decision_status":"DOWNSIDE_RISK_ALARM" if alarm else "RISK_BELOW_THRESHOLD_NO_DIRECTIONAL_CALL","risk_score":probability,"alarm_level":threshold,"risk_alarm_active":alarm,"decision_reason":"Pooled multi-asset 21-session downside-risk estimate. This estimates an 8% drawdown event, not price direction or expected return.","model_version":am.get("version"),"model_scope":"Pooled multi-asset risk model trained on many assets together; validation and holdout details are in governance."}
+            model_scope="Pooled multi-asset 21-session downside-risk model; not a directional forecast."
         else:
             reason=(latest_run.get("promotion_reason") if latest_run else "No symbol-specific model has completed chronological training and untouched holdout evaluation.")
             verdict={"verdict":"NO VALIDATED CALL","confidence":"N/A","interim":True,"decision_status":"CHALLENGER_NOT_PROMOTED" if latest_run else "SYMBOL_MODEL_NOT_TRAINED","decision_reason":reason,"risk_score":None,"alarm_level":None,"risk_alarm_active":None,"fusion":{"available":False,"reason":"No promoted symbol-specific model is available."}}
-            model_scope="Challenger model not promoted; previous champion retained and no unvalidated probability is served." if latest_run else "No validated neural forecast for this instrument. Train a symbol-specific risk model before displaying a risk probability."
+            model_scope="Challenger model not promoted; previous champion retained and no unvalidated probability is served." if latest_run else "No validated risk forecast yet. Press Train in the thesis section to train the pooled multi-asset model."
     q=chart_quantitative_intelligence(dates,closes,candles)
     payload={"symbol":symbol,"instrument_type":asset_type,"chart_instrument":symbol,
         "chart_source":source,"dates":dates,"closes":[round(x,4) for x in closes],
         "candles":candles,"intraday_candles":intraday,"intraday_status":{"status":"available" if intraday else "not available for this feed","bars":len(intraday)},
         "as_of":dates[-1],"live":live,"verdict":verdict,
-        "quantitative_intelligence":q,"model_scope":model_scope,"symbol_model":_asset_model(symbol) if not is_ndx else None,
-        "feature_drift":_asset_model_drift(am,dates,closes) if (not is_ndx and am) else {"available":False,"status":"no promoted symbol model"},
+        "quantitative_intelligence":q,"model_scope":model_scope,"symbol_model":_pool_public_summary(_asset_model(symbol)) if not is_ndx else None,
+        "feature_drift":_asset_model_drift(am,dates,closes,symbol) if (not is_ndx and am) else {"available":False,"status":"no promoted symbol model"},
         "data_note":source+"; no synthetic candles. Data availability depends on provider entitlements."}
     ASSET_CHART_CACHE[cache_key]=(time.time(),payload)
     return payload
+
 
 
 # -----------------------------------------------------------------------------
@@ -3171,7 +3182,7 @@ def _portfolio_payload(workspace):
         try:
             if sym in ASSET_INDEX_SERIES:
                 failed.append({"symbol":sym,"reason":"FRED indices are research benchmarks, not tradable portfolio holdings. Use an ETF proxy instead."}); continue
-            d=asset_chart_payload(sym,"equity",500); dates=d["dates"]; vals=d["closes"]
+            dates,vals=_portfolio_history(sym)
             series[sym]=dict(zip(dates,vals)); names[sym]=vals[-1]*h["quantity"] if vals else 0
         except Exception as exc: failed.append({"symbol":sym,"reason":str(exc)[:140]})
     usable=[s for s in series if len(series[s])>=31]
@@ -3558,6 +3569,596 @@ def _portfolio_save(workspace, holdings):
     return {"saved":True,"holdings":len(clean),"updated_at":now}
 
 
+
+# =============================================================================
+# MIRA v3 additions: durable learning files + ONE pooled multi-asset risk model
+# =============================================================================
+import bisect as _bisect
+
+LEARN_FILES=["champion.json","ledger.json","paper_trading.json","paper_trades.json","intraday_ab.json","target.json","pool_symbols.json"]
+def learn_restore_all():
+    """Pull every learning file back from Supabase (once per process) so a Render restart loses nothing."""
+    for name in LEARN_FILES: _supabase_restore_file(LEARN_DIR/name,"learning/"+name)
+def learn_backup_all():
+    for name in LEARN_FILES:
+        path=LEARN_DIR/name
+        if path.is_file(): _supabase_backup_file(path,"learning/"+name)
+
+_BACKUP_DIRTY=threading.Event()
+def _supabase_backup_intel_db_soon():
+    """Commits mark the database dirty; one worker uploads it at most every ~20 s instead of on every single commit."""
+    _BACKUP_DIRTY.set()
+
+def _backup_worker():
+    while True:
+        _BACKUP_DIRTY.wait(); time.sleep(20); _BACKUP_DIRTY.clear()
+        try: _supabase_backup_intel_db()
+        except Exception: pass
+
+def _mira_boot_restore():
+    try: learn_restore_all()
+    except Exception as exc: print("Learning-file restore skipped:",str(exc)[:120])
+    threading.Thread(target=_backup_worker,daemon=True,name="mira-db-backup").start()
+    try:
+        import signal
+        def _on_term(signum,frame):
+            try: learn_backup_all()
+            except Exception: pass
+            try: _supabase_backup_intel_db()
+            finally: raise SystemExit(0)
+        signal.signal(signal.SIGTERM,_on_term)   # Render sends SIGTERM before restarts/redeploys
+    except Exception: pass
+    try: SimpleHTTPRequestHandler.extensions_map[".webmanifest"]="application/manifest+json"
+    except Exception: pass
+
+# ---- Pooled model --------------------------------------------------------------
+POOLED_KEY="__POOLED__"
+POOLED_TYPE="pooled_gbm_ensemble"
+POOL_DEFAULT_SYMBOLS=["SPY","QQQ","IWM","DIA","XLK","XLF","XLE","XLV","XLY","XLP","XLI","XLU","XLB","XLRE","XLC","EFA","EEM","TLT","GLD",
+    "AAPL","MSFT","NVDA","AMZN","GOOGL","META","TSLA","JPM","XOM","JNJ","WMT","PG","V","HD","KO","PEP","BAC","CSCO","INTC","AMD","NFLX"]
+POOL_MAX_SYMBOLS=80
+POOL_STRIDE=5                     # every 5th day: 21-day labels overlap, so denser rows add little independent information
+POOL_HISTORY_START="2016-01-04T00:00:00Z"
+POOL_WARMUP=252
+POOL_FEATURES=["ret_1d","ret_5d","ret_20d","ret_60d","vol_5d","vol_20d","vol_60d","vol_5_vs_60","below_252d_high","vs_50d_avg","vs_200d_avg","downside_vol_20d","max_drawdown_60d",
+    "mkt_ret_20d","mkt_vol_20d","mkt_below_252d_high","mkt_vs_200d_avg","rel_ret_20d","rel_vol_20d","macro_yield_chg_20d","macro_credit_spread"]
+POOL_JOB={"running":False,"message":"Not started","progress":0.0,"error":None,"started":None,"finished":None,"last_attempt":0.0,"summary":None}
+POOL_LOCK=threading.Lock()
+POOL_HISTORY_CACHE={}
+POOL_MODEL_CACHE={"at":0.0,"model":None}
+POOL_SYMBOLS_FILE=LEARN_DIR/"pool_symbols.json"
+
+def pool_symbols_get():
+    _supabase_restore_file(POOL_SYMBOLS_FILE,"learning/pool_symbols.json")
+    try: raw=json.loads(POOL_SYMBOLS_FILE.read_text(encoding="utf-8"))
+    except (OSError,json.JSONDecodeError): raw=[]
+    return [s for s in raw if isinstance(s,str) and re.fullmatch(r"[A-Z0-9.-]{1,12}",s)]
+
+def pool_symbols_add(symbol):
+    symbol=str(symbol or "").upper().strip()
+    if not re.fullmatch(r"[A-Z0-9.-]{1,12}",symbol): raise ValueError("Invalid ticker symbol.")
+    cur=pool_symbols_get()
+    if symbol not in cur and symbol not in POOL_DEFAULT_SYMBOLS:
+        cur.append(symbol); cur=cur[-(POOL_MAX_SYMBOLS-len(POOL_DEFAULT_SYMBOLS)):]
+        LEARN_DIR.mkdir(parents=True,exist_ok=True)
+        POOL_SYMBOLS_FILE.write_text(json.dumps(cur),encoding="utf-8")
+        _supabase_backup_file(POOL_SYMBOLS_FILE,"learning/pool_symbols.json")
+    return symbol
+
+def _alpaca_daily_history(symbol):
+    """Adjusted daily closes, paginated (about 10 years of Alpaca IEX history). Cached 6 hours."""
+    hit=POOL_HISTORY_CACHE.get(symbol)
+    if hit and time.time()-hit[0]<21600: return hit[1]
+    if not (MARKET_API_KEY and MARKET_API_SECRET): raise RuntimeError("Alpaca credentials are not configured.")
+    headers={"APCA-API-KEY-ID":MARKET_API_KEY,"APCA-API-SECRET-KEY":MARKET_API_SECRET,"Accept":"application/json"}
+    token=None; rows={}; pages=0
+    while pages<6:
+        url=("https://data.alpaca.markets/v2/stocks/%s/bars?timeframe=1Day&adjustment=all&feed=iex&sort=asc&limit=10000&start=%s"%(symbol,POOL_HISTORY_START))+(("&page_token="+token) if token else "")
+        with urlopen(Request(url,headers=headers),timeout=25) as response: raw=json.loads(response.read())
+        for b in raw.get("bars") or []:
+            try:
+                v=float(b["c"])
+                if v>0 and math.isfinite(v): rows[str(b["t"])[:10]]=v
+            except (KeyError,TypeError,ValueError): continue
+        token=raw.get("next_page_token"); pages+=1
+        if not token: break
+    et=eastern_now()
+    done_today=(et.weekday()>=5 or et.time()>=dt_time(16,15))
+    if not done_today: rows.pop(et.date().isoformat(),None)      # never train on a partial bar
+    dates=sorted(rows); closes=[rows[d] for d in dates]
+    if len(closes)<POOL_WARMUP+60: raise RuntimeError("only %d daily bars available"%len(closes))
+    out=(dates,closes); POOL_HISTORY_CACHE[symbol]=(time.time(),out); return out
+
+def _pool_load_asset(symbol):
+    if symbol=="NASDAQ100": return load_price_series()
+    if symbol in ASSET_INDEX_SERIES:
+        rows=_fred_series_all(ASSET_INDEX_SERIES[symbol],2600)
+        return [d for d,_ in rows],[float(v) for _,v in rows]
+    return _alpaca_daily_history(symbol)
+
+def _pool_log_returns(closes):
+    out=[0.0]
+    for i in range(1,len(closes)): out.append(math.log(closes[i]/closes[i-1]))
+    return out
+
+def _pool_own_features(closes,ret,i):
+    def sd(k):
+        seg=ret[i-k+1:i+1]; m=sum(seg)/k; return math.sqrt(sum((x-m)**2 for x in seg)/k)
+    v5,v20,v60=sd(5),sd(20),sd(60)
+    last20=ret[i-19:i+1]; down=math.sqrt(sum(min(x,0.0)**2 for x in last20)/20)
+    peak=closes[i-59]; mdd=0.0
+    for c in closes[i-59:i+1]:
+        if c>peak: peak=c
+        mdd=min(mdd,c/peak-1)
+    return [ret[i],math.log(closes[i]/closes[i-5]),math.log(closes[i]/closes[i-20]),math.log(closes[i]/closes[i-60]),v5,v20,v60,(v5/v60) if v60>0 else 1.0,
+            closes[i]/max(closes[i-251:i+1])-1,closes[i]/(sum(closes[i-49:i+1])/50)-1,closes[i]/(sum(closes[i-199:i+1])/200)-1,down,mdd]
+
+_POOL_CTX_CACHE={"key":None,"at":0.0,"val":None}
+_POOL_CTX_CACHE={"key":None,"at":0.0,"ctx":None}
+def _pool_context(use_macro):
+    """Market context from the Nasdaq-100 series, indexed by date. Always lagged one day so training and serving see the same thing. Cached 30 minutes."""
+    dates,closes=load_price_series()
+    key=(dates[-1],len(dates),bool(use_macro))
+    if _POOL_CTX_CACHE["key"]==key and time.time()-_POOL_CTX_CACHE["at"]<1800: return _POOL_CTX_CACHE["ctx"]
+    ret=_pool_log_returns(closes); ctx={}
+    for i in range(POOL_WARMUP,len(closes)):
+        seg=ret[i-19:i+1]; m=sum(seg)/20; v20=math.sqrt(sum((x-m)**2 for x in seg)/20)
+        row=[math.log(closes[i]/closes[i-20]),v20,closes[i]/max(closes[i-251:i+1])-1,closes[i]/(sum(closes[i-199:i+1])/200)-1]
+        if use_macro:
+            mr=macro_row(dates[i]); row+= [mr[0],mr[1]]
+        else: row+=[0.0,0.0]
+        ctx[dates[i]]=row
+    out={"dates":sorted(ctx),"rows":ctx}
+    _POOL_CTX_CACHE.update({"key":key,"at":time.time(),"ctx":out})
+    return out
+
+def _pool_ctx_before(ctx,date_str):
+    k=_bisect.bisect_left(ctx["dates"],date_str)-1
+    return ctx["rows"][ctx["dates"][k]] if k>=0 else None
+
+def _pool_row(own,c):
+    # own[0..12] + market(4) + relative(2) + macro(2)
+    return own+[c[0],c[1],c[2],c[3],own[2]-c[0],(own[5]/c[1]) if c[1]>0 else 1.0,c[4],c[5]]
+
+def _pool_build_rows(symbol,dates,closes,ctx,stride,with_labels=True):
+    ret=_pool_log_returns(closes); n=len(closes)
+    if max(abs(x) for x in ret)>0.5: return []                 # corrupted/unadjusted series
+    out=[]; last=n-22 if with_labels else n-1
+    for i in range(POOL_WARMUP,last+1,stride):
+        c=_pool_ctx_before(ctx,dates[i])
+        if c is None: continue
+        x=_pool_row(_pool_own_features(closes,ret,i),c)
+        y=None
+        if with_labels: y=1 if min(closes[i+1:i+22])/closes[i]-1<=-0.08 else 0
+        out.append({"x":x,"y":y,"d":dates[i],"s":symbol})
+    return out
+
+def _pool_make_cuts(X,nbins=16):
+    cuts=[]
+    for j in range(len(X[0])):
+        vals=sorted(r[j] for r in X); n=len(vals); c=[]
+        for q in range(1,nbins):
+            v=vals[min(n-1,n*q//nbins)]
+            if not c or v>c[-1]: c.append(v)
+        cuts.append(c)
+    return cuts
+
+def _pool_binned(X,cuts): return [[_bisect.bisect_left(cuts[j],row[j]) for j in range(len(cuts))] for row in X]
+
+def _pool_build_tree(Xb,g,h,idx,feats,cuts,depth,lam,min_leaf,lr):
+    G=sum(g[i] for i in idx); H=sum(h[i] for i in idx); leaf={"v":-lr*G/(H+lam)}
+    if depth==0 or len(idx)<2*min_leaf: return leaf
+    best=None; total=len(idx); base_score=G*G/(H+lam)
+    for j in feats:
+        nb=len(cuts[j])+1
+        if nb<2: continue
+        Gs=[0.0]*nb; Hs=[0.0]*nb; Cs=[0]*nb
+        for i in idx:
+            b=Xb[i][j]; Gs[b]+=g[i]; Hs[b]+=h[i]; Cs[b]+=1
+        gl=hl=0.0; cl=0
+        for b in range(nb-1):
+            gl+=Gs[b]; hl+=Hs[b]; cl+=Cs[b]
+            if cl<min_leaf or total-cl<min_leaf: continue
+            gr=G-gl; hr=H-hl
+            gain=gl*gl/(hl+lam)+gr*gr/(hr+lam)-base_score
+            if best is None or gain>best[0]: best=(gain,j,b)
+    if best is None or best[0]<=1e-9: return leaf
+    _,j,b=best
+    left=[i for i in idx if Xb[i][j]<=b]; right=[i for i in idx if Xb[i][j]>b]
+    return {"f":j,"b":b,"t":cuts[j][b],"l":_pool_build_tree(Xb,g,h,left,feats,cuts,depth-1,lam,min_leaf,lr),"r":_pool_build_tree(Xb,g,h,right,feats,cuts,depth-1,lam,min_leaf,lr)}
+
+def _pool_tree_binned(node,xb):
+    while "f" in node: node=node["l"] if xb[node["f"]]<=node["b"] else node["r"]
+    return node["v"]
+
+def _pool_tree_raw(node,x):
+    while "f" in node: node=node["l"] if x[node["f"]]<=node["t"] else node["r"]
+    return node["v"]
+
+def _pool_strip_bins(node):
+    if "f" in node: return {"f":node["f"],"t":node["t"],"l":_pool_strip_bins(node["l"]),"r":_pool_strip_bins(node["r"])}
+    return {"v":round(node["v"],6)}
+
+def _pool_fit_member(Xb,y,vXb,vy,cuts,seed,rounds=140,lr=0.06,depth=2,lam=8.0,min_leaf=40,rowsample=0.6,colsample=0.65,patience=14):
+    rnd=random.Random(seed); n=len(y); F=len(cuts)
+    p0=min(.999,max(.001,sum(y)/n)); base=math.log(p0/(1-p0))
+    raw=[base]*n; vraw=[base]*len(vy); trees=[]; best_loss=float("inf"); best_k=0; stale=0
+    def ll(rawv,ys):
+        s=0.0
+        for z,t in zip(rawv,ys):
+            p=1/(1+math.exp(-max(-30.0,min(30.0,z)))); p=min(1-1e-9,max(1e-9,p)); s-=t*math.log(p)+(1-t)*math.log(1-p)
+        return s/len(ys)
+    for r in range(rounds):
+        g=[0.0]*n; h=[0.0]*n
+        for i in range(n):
+            p=1/(1+math.exp(-max(-30.0,min(30.0,raw[i])))); g[i]=p-y[i]; h[i]=max(p*(1-p),1e-6)
+        idx=[i for i in range(n) if rnd.random()<rowsample]
+        feats=rnd.sample(range(F),max(2,int(F*colsample)))
+        tree=_pool_build_tree(Xb,g,h,idx,feats,cuts,depth,lam,min_leaf,lr)
+        trees.append(tree)
+        for i in range(n): raw[i]+=_pool_tree_binned(tree,Xb[i])
+        for i in range(len(vy)): vraw[i]+=_pool_tree_binned(tree,vXb[i])
+        vl=ll(vraw,vy)
+        if vl<best_loss-1e-5: best_loss=vl; best_k=r+1; stale=0
+        else: stale+=1
+        if stale>=patience and r+1>=30: break
+    return {"base":base,"trees":[_pool_strip_bins(t) for t in trees[:best_k]],"rounds":best_k,"val_logloss":best_loss}
+
+def _pool_logit(model,x):
+    zs=[]
+    for m in model["members"]:
+        zs.append(m["base"]+sum(_pool_tree_raw(t,x) for t in m["trees"]))
+    return sum(zs)/len(zs)
+
+def _pool_sig(z): return 1/(1+math.exp(-max(-30.0,min(30.0,z))))
+
+def _pool_platt(logits,ys):
+    a=0.0; b=1.0
+    for _ in range(400):
+        ga=gb=0.0
+        for z,t in zip(logits,ys):
+            p=_pool_sig(a+b*z); ga+=p-t; gb+=(p-t)*z
+        a-=.05*ga/len(ys); b-=.05*gb/len(ys)
+    return {"intercept":a,"slope":b}
+
+def _pool_purge(date_str,days): return (date.fromisoformat(date_str)-timedelta(days=days)).isoformat()
+
+def pooled_status_payload():
+    m=_asset_model_orig(POOLED_KEY)
+    return {"job":dict(POOL_JOB),"champion":_pool_public_summary(m),"default_symbols":POOL_DEFAULT_SYMBOLS,"added_symbols":pool_symbols_get(),"features":POOL_FEATURES}
+
+def _pool_public_summary(model):
+    if not model or model.get("model_type")!=POOLED_TYPE: return model
+    return {k:v for k,v in model.items() if k not in ("members","calibration_full")}|{"members":len(model.get("members",[]))}
+
+def pooled_train(extra_symbols=()):
+    """Train ONE risk model on many assets at once. Chronological split, purge gap, validation early-stopping, untouched holdout."""
+    visible_status("training","Pooled model: gathering price history for many assets.",0.02)
+    POOL_JOB.update({"message":"Gathering price history...","progress":0.03})
+    try: refresh_macro()
+    except Exception: pass
+    use_macro=all(MACRO_CACHE.get("series",{}).get(k) and MACRO_CACHE["series"][k][0] for k in ("yield_10y","credit_spread"))
+    symbols=["NASDAQ100","SP500","DJIA"]+POOL_DEFAULT_SYMBOLS+pool_symbols_get()+[str(s).upper() for s in extra_symbols]
+    seen=set(); ordered=[]
+    for s in symbols:
+        if s not in seen and re.fullmatch(r"[A-Z0-9.-]{1,12}",s): seen.add(s); ordered.append(s)
+    ordered=ordered[:POOL_MAX_SYMBOLS+3]
+    ctx=_pool_context(use_macro); rows=[]; used=[]; skipped=[]
+    for k,sym in enumerate(ordered):
+        POOL_JOB.update({"message":"Loading %s (%d/%d)"%(sym,k+1,len(ordered)),"progress":0.03+0.25*(k+1)/len(ordered)})
+        try:
+            dates,closes=_pool_load_asset(sym)
+            built=_pool_build_rows(sym,dates,closes,ctx,POOL_STRIDE)
+            if len(built)<30: skipped.append({"symbol":sym,"reason":"too little usable history"}); continue
+            rows.extend(built); used.append({"symbol":sym,"rows":len(built),"first":built[0]["d"],"last":built[-1]["d"]})
+        except Exception as exc: skipped.append({"symbol":sym,"reason":str(exc)[:90]})
+        if sym not in ("NASDAQ100","SP500","DJIA") and MARKET_API_KEY: time.sleep(0.35)     # stay far below Alpaca's rate limit
+    if len(used)<3: raise ValueError("Pooled model needs at least 3 assets with usable history (got %d). Check Alpaca keys."%len(used))
+    rows.sort(key=lambda r:(r["d"],r["s"]))
+    uniq=sorted({r["d"] for r in rows}); da=uniq[int(len(uniq)*.60)]; db_=uniq[int(len(uniq)*.80)]
+    train=[r for r in rows if r["d"]<_pool_purge(da,32)]
+    valid=[r for r in rows if da<=r["d"]<_pool_purge(db_,32)]
+    test=[r for r in rows if r["d"]>=db_]
+    if len(train)<1500 or len(valid)<400 or len(test)<400: raise ValueError("Not enough pooled rows for a clean split (train %d, valid %d, test %d)."%(len(train),len(valid),len(test)))
+    POOL_JOB.update({"message":"Fitting %d-asset ensemble on %d rows..."%(len(used),len(train)),"progress":0.32})
+    cuts=_pool_make_cuts([r["x"] for r in train])
+    Xb=_pool_binned([r["x"] for r in train],cuts); vXb=_pool_binned([r["x"] for r in valid],cuts)
+    ytr=[r["y"] for r in train]; yva=[r["y"] for r in valid]
+    members=[]
+    for k,seed in enumerate((11,29,47)):
+        visible_status("training","Pooled model: boosted trees, ensemble member %d/3"%(k+1),0.32+0.5*k/3)
+        POOL_JOB.update({"message":"Fitting ensemble member %d/3"%(k+1),"progress":0.32+0.5*k/3})
+        members.append(_pool_fit_member(Xb,ytr,vXb,yva,cuts,seed))
+    model={"members":members}
+    vlog=[_pool_logit(model,r["x"]) for r in valid]
+    calib=_pool_platt(vlog,yva)
+    vprob=[_pool_sig(calib["intercept"]+calib["slope"]*z) for z in vlog]
+    best=(.5,-1.0); pos=sum(yva); neg=len(yva)-pos
+    for kk in range(5,81):
+        th=kk/100; tp=sum(1 for p,t in zip(vprob,yva) if p>=th and t); tn=sum(1 for p,t in zip(vprob,yva) if p<th and not t)
+        sc=(tp/pos+tn/neg)/2 if pos and neg else -1
+        if sc>best[1]: best=(th,sc)
+    threshold=best[0]
+    POOL_JOB.update({"message":"Scoring untouched holdout...","progress":0.88})
+    tprob=[_pool_sig(calib["intercept"]+calib["slope"]*_pool_logit(model,r["x"])) for r in test]; yte=[r["y"] for r in test]
+    rate=sum(yte)/len(yte); base_brier=rate*(1-rate)
+    brier=sum((p-t)**2 for p,t in zip(tprob,yte))/len(yte)
+    logloss=-sum(t*math.log(max(1e-9,p))+(1-t)*math.log(max(1e-9,1-p)) for p,t in zip(tprob,yte))/len(yte)
+    auc=auc_score(tprob,yte); block=max(21,int(21/POOL_STRIDE*len(used)))
+    ci=auc_block_ci(tprob,yte,block=block,n_boot=150,seed=31)
+    vol_idx=POOL_FEATURES.index("vol_20d"); auc_vol=auc_score([r["x"][vol_idx] for r in test],yte)
+    ndx=[(p,t) for p,t,r in zip(tprob,yte,test) if r["s"]=="NASDAQ100"]
+    oth=[(p,t) for p,t,r in zip(tprob,yte,test) if r["s"]!="NASDAQ100"]
+    auc_ndx=auc_score([a for a,_ in ndx],[b for _,b in ndx]) if len(ndx)>=50 else None
+    auc_oth=auc_score([a for a,_ in oth],[b for _,b in oth]) if len(oth)>=50 else None
+    pred=[int(p>=threshold) for p in tprob]
+    tp=sum(1 for a,t in zip(pred,yte) if a and t); fp=sum(1 for a,t in zip(pred,yte) if a and not t); fn=sum(1 for a,t in zip(pred,yte) if not a and t)
+    promoted=bool(len(test)>=400 and brier<base_brier and auc is not None and auc>.5 and ci is not None and ci[0]>.5)
+    status="champion" if promoted else "challenger_not_promoted"
+    created=datetime.now(timezone.utc).isoformat(timespec="seconds")
+    reason=("Passed untouched holdout: Brier beats the constant-rate baseline and the 95% block-bootstrap AUC lower bound exceeds 0.50." if promoted
+            else "Not promoted: needs Brier below the constant-rate baseline AND a 95% block-bootstrap AUC lower bound above 0.50 on the untouched holdout. The previous champion (if any) stays in service.")
+    saved={"version":3,"model_type":POOLED_TYPE,"symbol":POOLED_KEY,"instrument_type":"pooled","status":status,"label":"forward 21-session maximum drawdown >= 8%","horizon":21,
+        "features":POOL_FEATURES,"uses_macro":use_macro,"members":[{k:v for k,v in m.items() if k!="val_logloss"} for m in members],"calibration":calib,"threshold":threshold,
+        "assets_used":len(used),"assets":used,"assets_skipped":skipped,"train_rows":len(train),"validation_rows":len(valid),"purge_days":32,"stride_sessions":POOL_STRIDE,
+        "trained_through":max(r["d"] for r in train),"validation_period":[valid[0]["d"],valid[-1]["d"]],"holdout_period":[test[0]["d"],test[-1]["d"]],
+        "ensemble_rounds":[m["rounds"] for m in members],"cut_ranges":[[c[0],c[-1]] if c else [0.0,0.0] for c in cuts],
+        "holdout":{"rows":len(test),"positive_rate":rate,"brier":brier,"baseline_brier":base_brier,"log_loss":logloss,"auc":auc,"auc_block_bootstrap_95ci":ci,
+                   "auc_vol20_alone":auc_vol,"beats_vol20_alone":(auc is not None and auc_vol is not None and auc>auc_vol),"auc_nasdaq100_rows":auc_ndx,"auc_other_assets_rows":auc_oth,
+                   "precision":(tp/(tp+fp)) if tp+fp else None,"recall":(tp/(tp+fn)) if tp+fn else None,"false_positives":fp,"false_negatives":fn,"beats_constant_base_rate":brier<base_brier},
+        "promotion_reason":reason,"created_at":created,"data_as_of":max(r["d"] for r in rows),
+        "limitations":"Pooled daily price-and-macro downside classifier. It estimates the chance of an 8% drawdown within 21 sessions, not price direction or returns. Alpaca IEX closes are single-venue. Holdout estimates are noisy and are not evidence of profitable trading."}
+    db=intel_db(); run_id=__import__("uuid").uuid4().hex
+    try:
+        db.execute("INSERT INTO asset_model_runs(run_id,symbol,status,model_json,created_at,data_as_of) VALUES(?,?,?,?,?,?)",(run_id,POOLED_KEY,status,json.dumps(saved,allow_nan=False),created,saved["data_as_of"]))
+        if promoted:
+            db.execute("INSERT INTO asset_models(symbol,instrument_type,model_json,created_at,data_as_of) VALUES(?,?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET instrument_type=excluded.instrument_type,model_json=excluded.model_json,created_at=excluded.created_at,data_as_of=excluded.data_as_of",(POOLED_KEY,"pooled",json.dumps(saved,allow_nan=False),created,saved["data_as_of"]))
+        db.execute("DELETE FROM asset_model_runs WHERE symbol=? AND run_id NOT IN (SELECT run_id FROM asset_model_runs WHERE symbol=? ORDER BY created_at DESC LIMIT 25)",(POOLED_KEY,POOLED_KEY))
+        db.commit()
+    finally: db.close()
+    POOL_MODEL_CACHE.update({"at":0.0,"model":None})
+    try: record_learning_event("model_governance","pooled_model_trained",POOLED_KEY,{"status":status,"assets":len(used),"holdout":saved["holdout"],"trained_through":saved["trained_through"]})
+    except Exception: pass
+    return _pool_public_summary(saved)
+
+def _pooled_job_run(extra):
+    waited=0
+    while BRAIN_JOB.get("running") and waited<2400: time.sleep(5); waited+=5       # let the main Nasdaq-100 brain finish first (CPU is small)
+    try:
+        summary=pooled_train(extra)
+        POOL_JOB.update({"summary":summary,"error":None,"message":("Pooled model trained and PROMOTED." if summary["status"]=="champion" else "Pooled model trained but NOT promoted: "+summary["promotion_reason"]),"progress":1.0})
+        visible_status("complete",POOL_JOB["message"],1)
+    except Exception as exc:
+        POOL_JOB.update({"error":str(exc)[:240],"message":"Pooled training failed: "+str(exc)[:200],"progress":0.0}); visible_status("error",POOL_JOB["message"],0.0)
+    finally:
+        POOL_JOB.update({"running":False,"finished":datetime.now().isoformat(timespec="seconds")})
+
+def start_pooled_job(extra=()):
+    with POOL_LOCK:
+        if POOL_JOB["running"]: return {"started":False,"message":"Pooled training is already running."}
+        POOL_JOB.update({"running":True,"error":None,"message":"Starting...","progress":0.01,"started":datetime.now().isoformat(timespec="seconds"),"last_attempt":time.time()})
+    threading.Thread(target=_pooled_job_run,args=(tuple(extra),),daemon=True,name="mira-pooled-train").start()
+    return {"started":True,"message":"Pooled multi-asset training started in the background."}
+
+def pool_autopilot():
+    """Retrain the pooled model about weekly; a failed attempt is retried at most every 6 hours."""
+    if POOL_JOB["running"] or BRAIN_JOB.get("running"): return
+    if time.time()-POOL_JOB.get("last_attempt",0.0)<21600: return
+    db=intel_db()
+    try: row=db.execute("SELECT created_at FROM asset_model_runs WHERE symbol=? ORDER BY created_at DESC LIMIT 1",(POOLED_KEY,)).fetchone()
+    finally: db.close()
+    due=True
+    if row:
+        try: due=(datetime.now(timezone.utc)-datetime.fromisoformat(row[0])).total_seconds()>7*86400
+        except ValueError: due=True
+    if due: start_pooled_job()
+
+def _train_main_and_pooled(symbol,typ):
+    """One click: retrain the main Nasdaq-100 brain AND the pooled multi-asset model (with this symbol added to the pool)."""
+    if symbol not in ASSET_INDEX_SERIES: pool_symbols_add(symbol)
+    brain=start_brain_job(force=True)
+    pooled=start_pooled_job([symbol] if symbol not in ASSET_INDEX_SERIES else [])
+    return {"trained":False,"started":bool(brain.get("started") or pooled.get("started")),"symbol":symbol,"workflow":"main_neural_brain + pooled_multi_asset_model","brain":brain,"pooled":pooled,"model":None,
+        "message":"Training started: the main Nasdaq-100 brain retrains first, then one pooled model learns from all assets together (including %s). Watch /api/pooled and the live status panel."%symbol}
+
+# ---- Serving: wrap the existing per-symbol hooks so every stock/ETF uses the pooled champion ----
+_asset_model_orig=_asset_model
+def _asset_model(symbol):
+    if symbol==POOLED_KEY: return _asset_model_orig(symbol)
+    now=time.time()
+    if now-POOL_MODEL_CACHE["at"]>60:
+        POOL_MODEL_CACHE.update({"at":now,"model":_asset_model_orig(POOLED_KEY)})
+    return POOL_MODEL_CACHE["model"]          # legacy per-symbol models are deliberately no longer served
+
+def _pool_history_for(symbol,dates,closes):
+    if len(closes)>=POOL_WARMUP+5: return dates,closes
+    if not symbol: return None
+    return _pool_load_asset(symbol)
+
+def _pool_predict_latest(model,dates,closes,symbol=None):
+    hist=_pool_history_for(symbol,dates,closes)
+    if not hist: return None
+    d,c=hist
+    ctx=_pool_context(bool(model.get("uses_macro")))
+    ret=_pool_log_returns(c)
+    if len(c)<POOL_WARMUP+2 or max(abs(x) for x in ret)>0.5: return None
+    cx=_pool_ctx_before(ctx,d[-1])
+    if cx is None: return None
+    x=_pool_row(_pool_own_features(c,ret,len(c)-1),cx)
+    return _pool_sig(model["calibration"]["intercept"]+model["calibration"]["slope"]*_pool_logit(model,x))
+
+_asset_model_probability_orig=_asset_model_probability
+def _asset_model_probability(model,dates,closes,symbol=None):
+    if model.get("model_type")==POOLED_TYPE: return _pool_predict_latest(model,dates,closes,symbol)
+    return _asset_model_probability_orig(model,dates,closes)
+
+_asset_model_drift_orig=_asset_model_drift
+def _asset_model_drift(model,dates,closes,symbol=None):
+    if model.get("model_type")!=POOLED_TYPE: return _asset_model_drift_orig(model,dates,closes)
+    hist=_pool_history_for(symbol,dates,closes)
+    if not hist: return {"available":False,"status":"insufficient history"}
+    d,c=hist; ret=_pool_log_returns(c)
+    if len(c)<POOL_WARMUP+2: return {"available":False,"status":"insufficient history"}
+    ctx=_pool_context(bool(model.get("uses_macro"))); cx=_pool_ctx_before(ctx,d[-1])
+    if cx is None: return {"available":False,"status":"no market context"}
+    x=_pool_row(_pool_own_features(c,ret,len(c)-1),cx)
+    flagged=[]
+    for j,(lo,hi) in enumerate(model.get("cut_ranges",[])):
+        width=max(hi-lo,1e-9)
+        if x[j]<lo-width or x[j]>hi+width: flagged.append(model["features"][j])
+    return {"available":True,"features_outside_training_range":flagged,"status":"review_required" if flagged else "inside_training_range","method":"Flags features whose value today sits more than one inter-quantile width outside the range seen in training; not a formal population-stability test."}
+
+_chart_fast_verdict_orig=chart_fast_verdict
+def chart_fast_verdict(dates,closes,brain):
+    v=_chart_fast_verdict_orig(dates,closes,brain)
+    try:
+        m=_asset_model("NASDAQ100")
+        if m and m.get("model_type")==POOLED_TYPE and m.get("status")=="champion":
+            p=_pool_predict_latest(m,dates,closes,None)
+            if p is not None: v["pooled_risk_score"]=p; v["pooled_alarm_level"]=m.get("threshold"); v["pooled_alarm_active"]=p>=float(m.get("threshold",.5)); v["pooled_note"]="Second opinion from the multi-asset model; shown for comparison, not used to change the call."
+    except Exception: pass
+    return v
+
+
+_latest_asset_run_orig=_latest_asset_run
+def _latest_asset_run(symbol):
+    """Every non-pooled symbol reports the pooled model's latest run (that is the model that serves it)."""
+    return _latest_asset_run_orig(POOLED_KEY if symbol!=POOLED_KEY else symbol)
+
+def _portfolio_history(symbol):
+    """Cached daily history for portfolio risk: one provider call per symbol per 6 hours instead of two per request."""
+    d,c=_alpaca_daily_history(symbol)
+    return d[-500:],c[-500:]
+
+# ---- One-click broker connection (SnapTrade, read-only). Disabled until SNAPTRADE_CLIENT_ID / SNAPTRADE_CONSUMER_KEY are set. ----
+import base64 as _b64
+from urllib.parse import urlencode as _urlencode, quote as _urlquote
+SNAPTRADE_CLIENT_ID=os.environ.get("SNAPTRADE_CLIENT_ID","").strip()
+SNAPTRADE_CONSUMER_KEY=os.environ.get("SNAPTRADE_CONSUMER_KEY","").strip()
+SNAPTRADE_BASE=os.environ.get("SNAPTRADE_BASE_URL","https://api.snaptrade.com").strip().rstrip("/")
+
+def broker_configured(): return bool(SNAPTRADE_CLIENT_ID and SNAPTRADE_CONSUMER_KEY)
+
+def _snap_signature(full_path,query,body,consumer_key):
+    sig_object={"content":None if body is None or body=={} else body,"path":full_path,"query":query}
+    canonical=json.dumps(sig_object,separators=(",",":"),sort_keys=True)
+    return _b64.b64encode(hmac.new(consumer_key.encode(),canonical.encode(),hashlib.sha256).digest()).decode()
+
+def _snap_request(method,path,params=None,body=None):
+    if not broker_configured(): raise ValueError("Broker connections are not configured on this server (set SNAPTRADE_CLIENT_ID and SNAPTRADE_CONSUMER_KEY).")
+    query_items={"clientId":SNAPTRADE_CLIENT_ID,"timestamp":str(int(time.time()))}
+    query_items.update(params or {})
+    query=_urlencode(query_items)
+    full_path="/api/v1"+path
+    headers={"Signature":_snap_signature(full_path,query,body,SNAPTRADE_CONSUMER_KEY),"Accept":"application/json"}
+    data=None
+    if body is not None:
+        data=json.dumps(body).encode("utf-8"); headers["Content-Type"]="application/json"
+    request=Request(SNAPTRADE_BASE+full_path+"?"+query,data=data,method=method,headers=headers)
+    try:
+        with urlopen(request,timeout=20) as response: raw=response.read()
+    except HTTPError as exc:
+        detail=exc.read(400).decode("utf-8","replace")
+        raise ValueError("SnapTrade returned HTTP %d: %s"%(exc.code,detail[:200]))
+    except URLError as exc:
+        raise ValueError("Could not reach SnapTrade: "+str(exc.reason)[:120])
+    try: return json.loads(raw) if raw else {}
+    except ValueError: raise ValueError("SnapTrade returned an unreadable response.")
+
+def _broker_row(workspace):
+    db=intel_db()
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS broker_links(workspace TEXT PRIMARY KEY, snap_user_id TEXT NOT NULL, snap_user_secret TEXT NOT NULL, created_at TEXT NOT NULL, last_sync TEXT)")
+        return db.execute("SELECT snap_user_id,snap_user_secret,last_sync FROM broker_links WHERE workspace=?",(workspace,)).fetchone()
+    finally: db.close()
+
+def broker_status(workspace):
+    row=_broker_row(workspace)
+    return {"configured":broker_configured(),"linked":bool(row),"last_sync":(row["last_sync"] if row else None),"signed_in":True,"provider":"SnapTrade (read-only)"}
+
+def _safe_return_url(value):
+    value=str(value or "").strip()
+    if not value or len(value)>300: return None
+    if value.startswith("https://") or value.startswith("http://localhost") or value.startswith("http://127.0.0.1"): return value
+    return None
+
+def broker_connect(workspace,return_to=None):
+    if not broker_configured(): raise ValueError("Broker connections are not configured on this server yet. Add SNAPTRADE_CLIENT_ID and SNAPTRADE_CONSUMER_KEY in Render's environment.")
+    row=_broker_row(workspace)
+    if row: user_id,user_secret=row["snap_user_id"],row["snap_user_secret"]
+    else:
+        user_id="mira-"+str(workspace)[:48]
+        created=_snap_request("POST","/snapTrade/registerUser",None,{"userId":user_id})
+        user_secret=str((created or {}).get("userSecret") or "")
+        if not user_secret: raise ValueError("SnapTrade did not return a user secret; connection was not created.")
+        db=intel_db()
+        try:
+            db.execute("INSERT OR REPLACE INTO broker_links(workspace,snap_user_id,snap_user_secret,created_at) VALUES(?,?,?,?)",(workspace,user_id,user_secret,datetime.now(timezone.utc).isoformat(timespec="seconds")))
+            db.commit()
+        finally: db.close()
+    body={"connectionType":"read"}
+    back=_safe_return_url(return_to)
+    if back: body["customRedirect"]=back; body["immediateRedirect"]=True
+    login=_snap_request("POST","/snapTrade/login",{"userId":user_id,"userSecret":user_secret},body)
+    url=str((login or {}).get("redirectURI") or "")
+    if not url.startswith("https://"): raise ValueError("SnapTrade did not return a valid connection link.")
+    return {"redirect_url":url,"message":"Opening your broker's secure connection page. MIRA gets read-only access and never sees your password."}
+
+def _snap_position_symbol(position):
+    node=position.get("symbol") if isinstance(position,dict) else None
+    for _ in range(4):
+        if isinstance(node,str): return node
+        if isinstance(node,dict):
+            if isinstance(node.get("raw_symbol"),str): return node["raw_symbol"]
+            node=node.get("symbol")
+        else: return None
+    return node if isinstance(node,str) else None
+
+def broker_sync(workspace):
+    row=_broker_row(workspace)
+    if not row: raise ValueError("No broker is connected yet. Use Connect broker first.")
+    params={"userId":row["snap_user_id"],"userSecret":row["snap_user_secret"]}
+    accounts=_snap_request("GET","/accounts",params)
+    if not isinstance(accounts,list): accounts=[]
+    merged={}; skipped=[]
+    for account in accounts:
+        account_id=str((account or {}).get("id") or "")
+        if not account_id: continue
+        positions=_snap_request("GET","/accounts/"+_urlquote(account_id,safe="")+"/positions",params)
+        for position in (positions if isinstance(positions,list) else []):
+            raw_symbol=_snap_position_symbol(position)
+            symbol=str(raw_symbol or "").upper().strip()
+            try: units=float(position.get("units") if position.get("units") is not None else position.get("fractional_units"))
+            except (TypeError,ValueError): units=0.0
+            try: price=float(position.get("price") or 0.0)
+            except (TypeError,ValueError): price=0.0
+            if not re.fullmatch(r"[A-Z0-9.-]{1,12}",symbol) or not math.isfinite(units) or units<=0:
+                skipped.append(symbol or "unknown"); continue
+            entry=merged.setdefault(symbol,{"symbol":symbol,"quantity":0.0,"value":0.0})
+            entry["quantity"]+=units; entry["value"]+=units*(price if math.isfinite(price) else 0.0)
+    holdings=sorted(merged.values(),key=lambda h:-h["value"])[:50]
+    if not holdings: raise ValueError("Connected, but no stock or ETF positions were returned yet. Some brokers take a minute to finish the first sync; try again shortly.")
+    saved=_portfolio_save(workspace,[{"symbol":h["symbol"],"quantity":round(h["quantity"],6)} for h in holdings])
+    now=datetime.now(timezone.utc).isoformat(timespec="seconds")
+    db=intel_db()
+    try:
+        db.execute("UPDATE broker_links SET last_sync=? WHERE workspace=?",(now,workspace)); db.commit()
+    finally: db.close()
+    return {"synced":True,"accounts":len(accounts),"holdings":[{"symbol":h["symbol"],"quantity":round(h["quantity"],6)} for h in holdings],"skipped":sorted(set(skipped))[:20],"saved":saved,"last_sync":now}
+
+def broker_disconnect(workspace):
+    row=_broker_row(workspace)
+    if not row: return {"disconnected":True,"message":"No broker was connected."}
+    warning=None
+    try: _snap_request("DELETE","/snapTrade/deleteUser",{"userId":row["snap_user_id"]})
+    except Exception as exc: warning="Local link removed; SnapTrade cleanup reported: "+str(exc)[:120]
+    db=intel_db()
+    try:
+        db.execute("DELETE FROM broker_links WHERE workspace=?",(workspace,)); db.commit()
+    finally: db.close()
+    return {"disconnected":True,"message":warning or "Broker disconnected."}
+
+
 CHAT_RATE={}
 ADMIN_TOKEN=os.environ.get("MIRA_ADMIN_TOKEN","").strip()
 def is_public_request(h):
@@ -3707,6 +4308,15 @@ class Handler(SimpleHTTPRequestHandler):
             except MiraAuthError as exc: _json_response(self,{"error":str(exc)},exc.status)
             except Exception as exc: _json_response(self,{"error":str(exc)[:180]},400)
             return
+        if path=="/api/pooled":
+            try: _json_response(self,pooled_status_payload())
+            except Exception as exc: _json_response(self,{"error":str(exc)[:180]},500)
+            return
+        if path=="/api/broker/status":
+            try: _json_response(self,broker_status(_workspace(self)))
+            except MiraAuthError as exc: _json_response(self,{"configured":broker_configured(),"linked":False,"signed_in":False,"error":str(exc)})
+            except Exception as exc: _json_response(self,{"configured":broker_configured(),"error":str(exc)[:180]},400)
+            return
         if path=="/api/governance":
             try: _json_response(self,_governance_payload())
             except Exception as exc: _json_response(self,{"error":str(exc)[:180]},500)
@@ -3753,7 +4363,7 @@ class Handler(SimpleHTTPRequestHandler):
             if is_public_request(self):
                 # Only shared read-only APIs and authenticated personal-workspace actions are public.
                 # Shared model, provider-key, and paper-trading writes remain owner-only.
-                if path not in ("/api/theses","/api/portfolio","/api/workspace/migrate","/api/auth/signup","/api/auth/token","/api/auth/verify","/api/auth/logout"):
+                if path not in ("/api/theses","/api/portfolio","/api/workspace/migrate","/api/broker/connect","/api/broker/sync","/api/broker/disconnect","/api/auth/signup","/api/auth/token","/api/auth/verify","/api/auth/logout"):
                     if path in ("/api/agent","/api/model/train","/api/nasdaq","/api/brain","/api/train","/api/scan","/api/market-data/config","/api/paper-trade/toggle","/api/paper-trade/config","/api/overnight","/api/target","/api/paper-trade/sync") and not ADMIN_TOKEN:
                         raise PermissionError("Owner controls are disabled on this deployment. Set MIRA_ADMIN_TOKEN in the hosting environment before using them remotely.")
                     raise PermissionError("This control is owner-only. Enter the configured MIRA_ADMIN_TOKEN to use it remotely.")
@@ -3776,6 +4386,13 @@ class Handler(SimpleHTTPRequestHandler):
                     finally: db.close()
                     result={"deleted":True}
                 else: result=_save_thesis(ws,payload)
+            elif path=="/api/broker/connect":
+                if not rate_ok(self,"broker",6): raise PermissionError("Broker connection rate limit reached. Wait a minute and try again.")
+                result=broker_connect(_workspace(self),payload.get("return_to"))
+            elif path=="/api/broker/sync":
+                if not rate_ok(self,"broker",6): raise PermissionError("Broker sync rate limit reached. Wait a minute and try again.")
+                result=broker_sync(_workspace(self))
+            elif path=="/api/broker/disconnect": result=broker_disconnect(_workspace(self))
             elif path=="/api/portfolio": result=_portfolio_save(_workspace(self),payload.get("holdings",[]))
             elif path=="/api/model/train":
                 symbol=str(payload.get("symbol","")).upper().strip()
@@ -3789,7 +4406,9 @@ class Handler(SimpleHTTPRequestHandler):
                 # Canonical supported index symbols win; any other valid symbol is treated as an equity request.
                 if symbol in ASSET_INDEX_SERIES: typ="index"
                 elif typ=="index": typ="equity"
-                if typ=="index":
+                if True:
+                    result=_train_main_and_pooled(symbol,typ)
+                elif typ=="index":
                     if symbol not in ASSET_INDEX_SERIES: raise ValueError("Unsupported index. Choose NASDAQ100, SP500 or DJIA, or select Stocks & ETFs for a ticker.")
                     if symbol=="NASDAQ100":
                         job=start_brain_job(force=True)
@@ -3800,7 +4419,7 @@ class Handler(SimpleHTTPRequestHandler):
                         dates=[x[0] for x in rows]; closes=[x[1] for x in rows]
                         result={"trained":True,"model":_train_asset_model(symbol,typ,dates,closes)}
                 else:
-                    d=asset_chart_payload(symbol,"equity",1000); dates=d["dates"]; closes=d["closes"]
+                    d=asset_chart_payload(symbol,"equity",2520); dates=d["dates"]; closes=d["closes"]
                     result={"trained":True,"model":_train_asset_model(symbol,typ,dates,closes)}
             elif path=="/api/market-data/config":
                 key=str(payload.get("key","")).strip(); secret=str(payload.get("secret","")).strip()
@@ -3854,6 +4473,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers(); self.wfile.write(body)
 
 if __name__=="__main__":
+    _mira_boot_restore()
     import sys
     if "--train" in sys.argv:
         print("Training the MIRA neural risk brain on all of your price history. This takes a few minutes...")

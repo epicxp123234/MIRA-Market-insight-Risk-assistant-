@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>MIRA Live Market View</title>
 <style>
 :root{color-scheme:dark;--bg:#070b12;--panel:#0d1522;--line:#1c2a3b;--text:#e6edf7;--muted:#8292a6;--up:#26d7c0;--down:#ff6678;--warn:#f5bf42;--grey:#475569}
@@ -157,7 +157,7 @@ hr{border-color:#343434!important}
 @media(max-width:600px){.assetbar label,.assetbar input,.assetbar select,.assetbar button{width:100%;min-width:0}.assetbar .assetnote{min-width:0}}
 </style>
 <script src="/account.js"></script>
-</head>
+<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#212121"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="MIRA"><link rel="apple-touch-icon" href="/mira-icon-192.png"><link rel="icon" type="image/svg+xml" href="/mira-icon.svg"><link rel="stylesheet" href="/mira-mobile.css"></head>
 <body>
 <header>
   <h1>MIRA <span>/ Live market view</span></h1>
@@ -649,5 +649,5 @@ load();
 })();
 </script>
 <script>(function(){const $=id=>document.getElementById(id);async function refreshMiraLearning(){try{const r=await fetch('/api/learning',{cache:'no-store'});if(!r.ok)throw Error('Learning status unavailable');const d=await r.json();$('mlState').textContent=d.training_running?'MODEL TRAINING':(Number(d.predictions_graded||0)>0?'OUTCOMES GRADED · MONITORING':(d.enabled?'NO GRADED OUTCOMES':'OFFLINE'));$('mlEvents').textContent=Number(d.events_total||0).toLocaleString();$('mlGraded').textContent=Number(d.predictions_graded||0).toLocaleString();$('mlPending').textContent=Number(d.predictions_pending||0).toLocaleString();$('mlTrained').textContent=d.model_trained_through||'Not trained';$('mlSources').replaceChildren();(d.sources||[]).forEach(x=>{const e=document.createElement('span');e.textContent=x.source+': '+x.events+' · '+(x.last_seen||'');$('mlSources').append(e)});const ev=d.event_learning||{},em=ev.model||{};$('mlEventCaptured').textContent=Number(ev.captured_events||0).toLocaleString();$('mlEventLabels').textContent=Number(ev.outcomes_graded||0).toLocaleString();$('mlEventPending').textContent=Number(ev.outcomes_pending||0).toLocaleString();$('mlEventModelStatus').textContent=!ev.enabled?'OFF':(em.status==='shadow_evaluated'?'SHADOW TESTED':'COLLECTING');let eventText=(ev.enabled?(em.message||ev.runtime?.message||'No event-model run yet.'):(ev.runtime?.message||em.message||'No event-model run yet.'))+' V1 uses keyword-count news cues, filing form/description, accession-matched SEC XBRL ratios and lagged prices; it does not read full filing text. The challenger is shadow-only and never changes the live call.';if(em.news_filings_plus_price&&em.price_only_baseline){const n=em.news_filings_plus_price,p=em.price_only_baseline;eventText+=' Purged walk-forward windows ('+Number(em.walk_forward_window_count||0)+' folds; n='+Number(n.n||0)+', '+Number(em.holdout_dates||0)+' dates, '+Number(em.holdout_symbols||0)+' symbols): event+price accuracy '+(100*Number(n.accuracy||0)).toFixed(1)+'%, balanced '+(n.balanced_accuracy==null?'n/a':(100*Number(n.balanced_accuracy)).toFixed(1)+'%')+', price-only '+(100*Number(p.accuracy||0)).toFixed(1)+'%, training-majority '+(100*Number((em.training_majority_baseline||{}).accuracy||0)).toFixed(1)+'%; Brier '+Number(n.brier||0).toFixed(4)+' vs '+Number(p.brier||0).toFixed(4)+'; AUC '+(n.auc==null?'n/a':Number(n.auc).toFixed(3))+' vs '+(p.auc==null?'n/a':Number(p.auc).toFixed(3))+'.'}$('mlEventModel').textContent=eventText;$('mlPolicy').textContent=d.learning_policy+' '+d.continuous_compute_note}catch(e){$('mlState').textContent='STATUS UNAVAILABLE';$('mlPolicy').textContent=e.message}}refreshMiraLearning();setInterval(refreshMiraLearning,30000)})();</script>
-</body>
+<script src="/mira-extras.js" defer></script></body>
 </html>
