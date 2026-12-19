@@ -106,6 +106,8 @@ def visible_status(stage, detail, progress=None, network=None):
     events.append({"time":time.strftime("%H:%M:%S"),"stage":stage,"detail":str(detail)[:220]})
     ENGINE_STATUS.update({"state":stage,"detail":str(detail)[:220],"events":events[-50:]})
     if progress is not None: ENGINE_STATUS["progress"]=max(0.0,min(1.0,float(progress)))
+    if progress is not None and stage in ("preparing","training") and globals().get("BRAIN_JOB",{}).get("running"):
+        BRAIN_JOB["progress"]=max(BRAIN_JOB.get("progress",0.0),min(0.99,BRAIN_PROG[0]+BRAIN_PROG[1]*min(1.0,float(progress)/0.4)))
     if network is not None: ENGINE_STATUS["network"]=network
 
 def nth_sunday(year, month, n):
@@ -1295,7 +1297,9 @@ def macro_row(d):
     rec=_macro_value_on("recession",d,0.0)
     return [yield_chg,credit,0.0]  # recession flag disabled: NBER announces dates months late, so using it same-day leaks the future
 
-BRAIN_JOB={"running":False,"message":"","error":None,"started":None}
+BRAIN_JOB={"running":False,"message":"","error":None,"started":None,"progress":0.0,"started_ts":None}
+BRAIN_PROG=[0.0,1.0]
+SESSION={"start":None,"end":None,"stages":[]}
 BRAIN_LOCK=threading.Lock()
 
 def brain_path():
@@ -1468,7 +1472,8 @@ def brain_job(force=False):
             if champ_features!=ALL_FEATURES and MACRO_CACHE.get("series"):
                 candidates.append((champ["hidden"],"with macro features (10-year yield change, credit spread, recession flag)",0.01,ALL_FEATURES))
             results=[]
-            for hidden,kind,tol,feature_names in candidates:
+            for k,(hidden,kind,tol,feature_names) in enumerate(candidates):
+                BRAIN_PROG[:]=[k/len(candidates),1.0/len(candidates)]; BRAIN_JOB["message"]="Self-improvement: training challenger %d of %d (%s)..."%(k+1,len(candidates),kind)
                 cand=train_brain(dates,closes,hidden,feature_names)
                 results.append((cand,kind,tol,cand.get("validation",{}).get("auc"),cand["holdout"].get("auc")))
             # Candidate choice uses the validation block only. The chronological holdout is reserved for the final promotion gate.
@@ -1491,14 +1496,33 @@ def brain_job(force=False):
     except Exception as exc:
         BRAIN_JOB["error"]=str(exc); BRAIN_JOB["message"]="Brain job failed: "+str(exc); visible_status("error",str(exc),0.0)
     finally:
-        BRAIN_JOB["running"]=False
+        BRAIN_PROG[:]=[0.0,1.0]; BRAIN_JOB["progress"]=0.0 if BRAIN_JOB.get("error") else 1.0; BRAIN_JOB["running"]=False
 
 def start_brain_job(force=False):
     with BRAIN_LOCK:
         if BRAIN_JOB["running"]: return {"started":False,"message":"A brain training job is already running."}
-        BRAIN_JOB.update({"running":True,"error":None,"message":"Starting...","started":datetime.now().isoformat(timespec="seconds")})
+        BRAIN_JOB.update({"running":True,"error":None,"message":"Starting...","progress":0.0,"started_ts":time.time(),"started":datetime.now().isoformat(timespec="seconds")}); _session_touch("Nasdaq-100 risk brain")
     threading.Thread(target=brain_job,args=(force,),daemon=True).start()
     return {"started":True,"message":"Brain job started; watch the live network panel for progress."}
+
+def _session_touch(name):
+    now=time.time()
+    if SESSION["start"] is None or SESSION["end"] is not None: SESSION.update({"start":now,"end":None,"stages":[]})
+    if name not in SESSION["stages"]: SESSION["stages"].append(name)
+
+def training_progress():
+    """One honest progress report for every training job: percent, time left, and the current step."""
+    jobs={"Nasdaq-100 risk brain":BRAIN_JOB,"Pooled multi-asset model":POOL_JOB}; now=time.time(); rows=[]
+    for name in SESSION["stages"]:
+        j=jobs[name]; pct=100.0 if (not j["running"] and not j.get("error")) else 100*float(j.get("progress") or 0.0)
+        if not j["running"] and j.get("error"): pct=0.0
+        rows.append({"name":name,"percent":round(pct,1),"state":"running" if j["running"] else ("failed" if j.get("error") else "done"),"message":j.get("message") or ""})
+    running=any(r["state"]=="running" for r in rows)
+    if not running and SESSION["stages"] and SESSION["end"] is None: SESSION["end"]=now
+    pct=sum(r["percent"] for r in rows)/len(rows) if rows else 0.0
+    elapsed=((SESSION["end"] or now)-SESSION["start"]) if SESSION["start"] else 0.0
+    eta=elapsed*(100-pct)/pct if running and pct>=5 and elapsed>=10 else None
+    return {"running":running,"percent":round(pct,1),"elapsed_seconds":round(elapsed),"eta_seconds":None if eta is None else round(eta),"detail":ENGINE_STATUS.get("detail") if running else None,"stages":rows,"finished":bool(rows) and not running,"trained_through":(brain_load() or {}).get("trained_through")}
 
 def brain_status():
     b=brain_load()
@@ -3936,7 +3960,7 @@ def _pooled_job_run(extra):
 def start_pooled_job(extra=()):
     with POOL_LOCK:
         if POOL_JOB["running"]: return {"started":False,"message":"Pooled training is already running."}
-        POOL_JOB.update({"running":True,"error":None,"message":"Starting...","progress":0.01,"started":datetime.now().isoformat(timespec="seconds"),"last_attempt":time.time()})
+        POOL_JOB.update({"running":True,"error":None,"message":"Starting...","progress":0.01,"started_ts":time.time(),"started":datetime.now().isoformat(timespec="seconds"),"last_attempt":time.time()}); _session_touch("Pooled multi-asset model")
     threading.Thread(target=_pooled_job_run,args=(tuple(extra),),daemon=True,name="mira-pooled-train").start()
     return {"started":True,"message":"Pooled multi-asset training started in the background."}
 
@@ -4730,6 +4754,8 @@ class Handler(SimpleHTTPRequestHandler):
             except MiraAuthError as exc: _json_response(self,{"error":str(exc)},exc.status)
             except Exception as exc: _json_response(self,{"error":str(exc)[:180]},400)
             return
+        if path=="/api/training":
+            _json_response(self,training_progress()); return
         if path=="/api/pooled":
             try: _json_response(self,pooled_status_payload())
             except Exception as exc: _json_response(self,{"error":str(exc)[:180]},500)
