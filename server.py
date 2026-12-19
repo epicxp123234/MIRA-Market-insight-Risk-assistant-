@@ -4203,6 +4203,343 @@ LIVE_PAGE_FIXES=[
   r"""<div class="sub">Research signal, not advice · Confidence: <b>"""),
 ]
 
+# ---------- Vector autoregression: y_t = c + A1 y_{t-1} + ... + Ap y_{t-p} + e_t ----------
+VAR_STATE={"running":False,"result":None,"error":None,"at":0.0}
+VAR_LOCK=threading.Lock()
+
+def _var_series(closes):
+    r=[0.0]+[100*math.log(b/a) for a,b in zip(closes,closes[1:])]
+    lv=lambda i,n: math.log(sum(x*x for x in r[i-n+1:i+1])/n+0.01)
+    return [[r[i],lv(i,5),lv(i,22)] for i in range(22,len(r))]
+
+def _var_solve(A,B):
+    n=len(A); M=[A[i]+B[i] for i in range(n)]
+    for c in range(n):
+        p=max(range(c,n),key=lambda i:abs(M[i][c])); M[c],M[p]=M[p],M[c]
+        d=M[c][c]; M[c]=[v/d for v in M[c]]
+        for i in range(n):
+            f=M[i][c]
+            if i!=c and f: M[i]=[a-f*b for a,b in zip(M[i],M[c])]
+    return [row[n:] for row in M]
+
+def _var_x(y,t,p):
+    return [1.0]+[v for l in range(1,p+1) for v in y[t-l]]
+
+def _var_fit(y,end,p,window,ridge):
+    """Ridge least squares B=(X'X+lambda I)^-1 X'Y using only rows before `end`."""
+    ts=range(max(p,end-window),end); X=[_var_x(y,t,p) for t in ts]
+    cols=list(zip(*X)); ys=list(zip(*[y[t] for t in ts])); n=len(cols)
+    XtX=[[sum(a*b for a,b in zip(cols[i],cols[j])) for j in range(n)] for i in range(n)]
+    for i in range(1,n): XtX[i][i]+=ridge*len(X)
+    return _var_solve(XtX,[[sum(a*b for a,b in zip(c,o)) for o in ys] for c in cols])
+
+def _var_step(B,x):
+    return [sum(x[i]*B[i][k] for i in range(len(x))) for k in range(3)]
+
+def _var_path(B,hist,p,h,shocks=None):
+    path=[list(v) for v in hist[-max(p,1):]]
+    for s in range(h):
+        nxt=_var_step(B,_var_x(path,len(path),p))
+        if shocks: nxt=shocks(s,nxt,path[-1])
+        path.append(nxt)
+    return path[-h:]
+
+def _var_score(y,cfg,start,end):
+    """Walk-forward error of the 5-day-ahead log variance, against 'tomorrow looks like today'."""
+    p,window,ridge=cfg; err=base=0.0; hit=up=n=0; B=None
+    for k,t in enumerate(range(start,end-5,5)):
+        if k%25==0: B=_var_fit(y,t,p,window,ridge)
+        f=_var_path(B,y[t-p:t],p,5); actual=y[t+4][1]
+        err+=(f[-1][1]-actual)**2; base+=(y[t-1][1]-actual)**2
+        hit+=(f[0][0]>0)==(y[t][0]>0); up+=y[t][0]>0; n+=1
+    return {"mse":err/n,"baseline_mse":base/n,"skill":1-err/base,"direction_hit":hit/n,"always_up_hit":up/n,"samples":n}
+
+def _var_run():
+    try:
+        dates,closes=load_price_series(); y=_var_series(closes); N=len(y)
+        file=LEARN_DIR/"var_champion.json"
+        try: champ=tuple(json.loads(file.read_text())["config"])
+        except Exception: champ=(1,1260,0.01)
+        tried=[champ]+[(p,w,l) for p in (1,5,10) for w in (1260,2520) for l in (0.001,0.1) if (p,w,l)!=champ]
+        # selection uses older data only; the newest 504 days never choose the model
+        scores={c:_var_score(y,c,N-1512,N-504)["mse"] for c in tried}
+        best=min(scores,key=scores.get)
+        promoted=scores[best]<scores[champ]*0.995
+        if promoted: champ=best
+        holdout=_var_score(y,champ,N-504,N)
+        LEARN_DIR.mkdir(parents=True,exist_ok=True); file.write_text(json.dumps({"config":champ}))
+        p,window,ridge=champ; B=_var_fit(y,N,p,window,ridge)
+        res=[]
+        for t in range(N-min(window,N-p),N):
+            e=[a-b for a,b in zip(y[t],_var_step(B,_var_x(y,t,p)))]
+            e[0]/=math.exp(y[t-1][1]/2); res.append(e)
+        rng=random.Random(7); hits=0; sims=1000
+        for _ in range(sims):
+            total=[0.0,0.0]
+            def shock(s,mean,prev):
+                e=rng.choice(res)
+                v=[mean[0]+e[0]*math.exp(prev[1]/2),mean[1]+e[1],mean[2]+e[2]]
+                v[1]=max(-4.0,min(5.0,v[1])); v[2]=max(-4.0,min(5.0,v[2]))
+                total[0]+=v[0]; total[1]=min(total[1],total[0]); return v
+            _var_path(B,y,p,21,shock); hits+=total[1]<=100*math.log(0.92)
+        vol=math.sqrt(math.exp(_var_path(B,y,p,5)[-1][1])*252)
+        VAR_STATE["result"]={"as_of":dates[-1],"lags":p,"window":window,"ridge":ridge,"promoted":promoted,"candidates":len(tried),"holdout":holdout,"forecast_vol_annual_pct":vol,"drop8_in_21d_probability":hits/sims,"note":"Research estimate. The drop probability is simulated and not yet calibrated."}
+        VAR_STATE["result"].update(_ws_extra(y,closes[:],dates,champ))
+        VAR_STATE["error"]=None
+    except Exception as exc:
+        VAR_STATE["error"]=str(exc)[:200]
+    finally:
+        VAR_STATE["running"]=False; VAR_STATE["at"]=time.time()
+
+# ---------- Workspace engine: benchmarks, regime, uncertainty, risk, drift ----------
+def _ws_garch(r,train_end):
+    var=sum(x*x for x in r[:train_end])/train_end; best=None
+    for a in (0.03,0.05,0.08,0.1,0.13,0.16):
+        for b in (0.75,0.8,0.84,0.87,0.9,0.93):
+            if a+b>=0.999: continue
+            w=var*(1-a-b); s=var; ll=0.0
+            for x in r[:train_end]:
+                s=max(s,1e-6); ll+=math.log(s)+x*x/s; s=w+a*x*x+b*s
+            if best is None or ll<best[0]: best=(ll,w,a,b)
+    return best[1:]
+
+def _ws_hmm(x,iters=25):
+    """Two-state Gaussian hidden Markov model fitted by Baum-Welch."""
+    v=sum(a*a for a in x)/len(x); vs=[v*0.5,v*3]; mu=[0.0,0.0]; A=[[0.97,0.03],[0.05,0.95]]; pi=[0.7,0.3]; T=len(x)
+    for _ in range(iters):
+        B=[[max(1e-300,math.exp(-(a-mu[k])**2/(2*vs[k]))/math.sqrt(2*math.pi*vs[k])) for k in (0,1)] for a in x]
+        al=[];c=[];prev=None
+        for t in range(T):
+            f=[(pi[k] if t==0 else prev[0]*A[0][k]+prev[1]*A[1][k])*B[t][k] for k in (0,1)]
+            z=f[0]+f[1]; prev=[f[0]/z,f[1]/z]; al.append(prev); c.append(z)
+        be=[[1.0,1.0] for _ in range(T)]
+        for t in range(T-2,-1,-1):
+            be[t]=[sum(A[i][j]*B[t+1][j]*be[t+1][j] for j in (0,1))/c[t+1] for i in (0,1)]
+        g=[[al[t][k]*be[t][k] for k in (0,1)] for t in range(T)]
+        xi=[[sum(al[t][i]*A[i][j]*B[t+1][j]*be[t+1][j]/c[t+1] for t in range(T-1)) for j in (0,1)] for i in (0,1)]
+        A=[[xi[i][j]/sum(xi[i]) for j in (0,1)] for i in (0,1)]
+        for k in (0,1):
+            n=sum(q[k] for q in g); mu[k]=sum(q[k]*a for q,a in zip(g,x))/n; vs[k]=max(1e-4,sum(q[k]*(a-mu[k])**2 for q,a in zip(g,x))/n)
+        pi=g[0]
+    hot=0 if vs[0]>vs[1] else 1
+    return {"turbulent_probability":al[-1][hot],"calm_vol_pct":math.sqrt(vs[1-hot]*252),"turbulent_vol_pct":math.sqrt(vs[hot]*252),"stay_turbulent":A[hot][hot]}
+
+def _ws_fracdiff(closes):
+    x=[math.log(c) for c in closes[-3000:]]
+    for d in (0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0):
+        w=[1.0]
+        for k in range(1,250):
+            w.append(-w[-1]*(d-k+1)/k)
+            if abs(w[-1])<1e-4: break
+        z=[sum(w[k]*x[t-k] for k in range(len(w))) for t in range(len(w),len(x))]
+        lag=z[:-1]; dz=[b-a for a,b in zip(z,z[1:])]; n=len(dz); mx=sum(lag)/n; my=sum(dz)/n
+        sxx=sum((a-mx)**2 for a in lag); slope=sum((a-mx)*(b-my) for a,b in zip(lag,dz))/sxx
+        sse=sum((b-my-slope*(a-mx))**2 for a,b in zip(lag,dz)); t=slope/math.sqrt(sse/(n-2)/sxx)
+        if t<-2.86:
+            p=x[len(w):]; mp=sum(p)/len(p); mz=sum(z)/len(z)
+            corr=sum((a-mp)*(b-mz) for a,b in zip(p,z))/math.sqrt(sum((a-mp)**2 for a in p)*sum((b-mz)**2 for b in z))
+            return {"d":d,"t_stat":t,"memory_kept":corr}
+    return {"d":None,"t_stat":None,"memory_kept":None}
+
+def _ws_gbt(X,T,rounds=80,rate=0.08):
+    """Gradient-boosted decision stumps (squared error)."""
+    cols=list(zip(*X)); cuts=[[sorted(c)[len(c)*i//12] for i in range(1,12)] for c in cols]
+    bins=[[bisect.bisect_left(cu,v) for v in c] for c,cu in zip(cols,cuts)]
+    base=sum(T)/len(T); res=[t-base for t in T]; trees=[]; n=len(T)
+    for _ in range(rounds):
+        best=None
+        for j,bj in enumerate(bins):
+            S=[0.0]*12; C=[0]*12
+            for k,e in zip(bj,res): S[k]+=e; C[k]+=1
+            total=sum(S); ls=0.0; lc=0
+            for k in range(11):
+                ls+=S[k]; lc+=C[k]
+                if 0<lc<n:
+                    gain=ls*ls/lc+(total-ls)**2/(n-lc)
+                    if best is None or gain>best[0]: best=(gain,j,k,ls/lc,(total-ls)/(n-lc))
+        _,j,k,a,b=best; trees.append((j,cuts[j][k],rate*a,rate*b))
+        res=[e-rate*(a if q<=k else b) for e,q in zip(res,bins[j])]
+    return lambda x: base+sum(a if x[j]<=c else b for j,c,a,b in trees)
+
+def _ws_feat(y,t):
+    return y[t-1]+y[t-2]+[y[t-6][1],min(0.0,y[t-1][0])]
+
+def _ws_cpcv(y):
+    """Combinatorial purged cross-validation: 6 blocks, 2 held out, 15 splits, 5-day purge and embargo."""
+    ids=list(range(max(6,len(y)-3000),len(y)-5,3)); size=len(ids)//6
+    groups=[ids[i*size:(i+1)*size] for i in range(6)]; out=[]
+    for i in range(6):
+        for j in range(i+1,6):
+            test=groups[i]+groups[j]
+            spans=[(groups[g][0]-10,groups[g][-1]+10) for g in (i,j)]
+            train=[t for t in ids if not any(a<=t<=b for a,b in spans)]
+            f=_ws_gbt([_ws_feat(y,t) for t in train],[y[t+4][1] for t in train],40,0.12)
+            e=sum((f(_ws_feat(y,t))-y[t+4][1])**2 for t in test); base=sum((y[t-1][2]-y[t+4][1])**2 for t in test)
+            out.append(1-e/base)
+    out.sort()
+    return {"splits":len(out),"median_skill":out[len(out)//2],"worst_skill":out[0],"positive":sum(v>0 for v in out)}
+
+try:
+    import numpy as np
+except Exception:
+    np=None
+
+def _gru_init(D,H,seed):
+    g=np.random.default_rng(seed); w=lambda a,b:g.normal(0,1/math.sqrt(a),(a,b))
+    return {"Wz":w(D,H),"Wr":w(D,H),"Wn":w(D,H),"Uz":w(H,H),"Ur":w(H,H),"Un":w(H,H),"bz":np.zeros(H),"br":np.zeros(H),"bn":np.zeros(H),"Wo":w(H,1),"bo":np.zeros(1)}
+
+def _gru_fwd(P,X):
+    sig=lambda a:1/(1+np.exp(-a)); h=np.zeros((X.shape[0],P["Uz"].shape[0])); cache=[]
+    for t in range(X.shape[1]):
+        x=X[:,t]; z=sig(x@P["Wz"]+h@P["Uz"]+P["bz"]); r=sig(x@P["Wr"]+h@P["Ur"]+P["br"])
+        n=np.tanh(x@P["Wn"]+(r*h)@P["Un"]+P["bn"]); cache.append((x,h,z,r,n)); h=(1-z)*n+z*h
+    return (h@P["Wo"]+P["bo"])[:,0],h,cache
+
+def _gru_back(P,h,cache,dout):
+    G={k:np.zeros_like(v) for k,v in P.items()}; d=dout[:,None]; G["Wo"]=h.T@d; G["bo"]=d.sum(0); dh=d@P["Wo"].T
+    for x,hp,z,r,n in reversed(cache):
+        dan=dh*(1-z)*(1-n*n); daz=dh*(hp-n)*z*(1-z); drh=dan@P["Un"].T; dar=drh*hp*r*(1-r)
+        G["Wn"]+=x.T@dan; G["Un"]+=(r*hp).T@dan; G["bn"]+=dan.sum(0)
+        G["Wz"]+=x.T@daz; G["Uz"]+=hp.T@daz; G["bz"]+=daz.sum(0)
+        G["Wr"]+=x.T@dar; G["Ur"]+=hp.T@dar; G["br"]+=dar.sum(0)
+        dh=dh*z+drh*r+daz@P["Uz"].T+dar@P["Ur"].T
+    return G
+
+def _gru_fit(X,Y,H,epochs,seed):
+    mx=X.reshape(-1,X.shape[2]).mean(0); sx=X.reshape(-1,X.shape[2]).std(0)+1e-9; my=Y.mean(); sy=Y.std()+1e-9
+    Xn=(X-mx)/sx; Yn=(Y-my)/sy; P=_gru_init(X.shape[2],H,seed); g=np.random.default_rng(seed)
+    M={k:np.zeros_like(v) for k,v in P.items()}; V={k:np.zeros_like(v) for k,v in P.items()}; step=0
+    for ep in range(epochs):
+        order=g.permutation(len(Xn)); lr=0.01*(0.5**(ep//6))
+        for i in range(0,len(order),128):
+            b=order[i:i+128]; out,h,cache=_gru_fwd(P,Xn[b]); G=_gru_back(P,h,cache,2*(out-Yn[b])/len(b))
+            norm=math.sqrt(sum(float((v*v).sum()) for v in G.values()))
+            step+=1
+            for k in P:
+                gr=G[k]*min(1.0,1.0/(norm+1e-9)); M[k]=0.9*M[k]+0.1*gr; V[k]=0.999*V[k]+0.001*gr*gr
+                P[k]-=lr*(M[k]/(1-0.9**step))/(np.sqrt(V[k]/(1-0.999**step))+1e-8)
+    return lambda Z: _gru_fwd(P,(Z-mx)/sx)[0]*sy+my
+
+def _ws_gru(y,dts,comp,N):
+    """Recurrent net on 22-day windows. Trains on Nasdaq Composite history (1971 on), never on dates after its cut-off."""
+    if np is None: return None
+    dc,cc=comp; yc=_var_series(cc); dcs=dc[22:]; cut=dts[N-1008]
+    idx=[t for t in range(30,len(yc)-5) if dcs[t+4]<cut]
+    X=np.array([yc[t-22:t] for t in idx]); Y=np.array([yc[t+4][1] for t in idx])
+    va=range(N-1008,N-504,5); XV=np.array([y[t-22:t] for t in va]); YV=np.array([y[t+4][1] for t in va])
+    best=None
+    for H in (8,16):
+        f=_gru_fit(X,Y,H,12,1); err=float(((f(XV)-YV)**2).mean())
+        if best is None or err<best[0]: best=(err,H,f)
+    return {"predict":lambda t: float(best[2](np.array([y[t-22:t]]))[0]),"hidden":best[1],"samples":len(idx),"first_date":dcs[idx[0]]}
+
+def _ws_comp():
+    rows=[]
+    for line in (DATA_DIR/"nasdaq_composite_daily.csv").read_text().splitlines()[1:]:
+        d,_,v=line.partition(",")
+        try: rows.append((d,float(v)))
+        except ValueError: pass
+    return [d for d,_ in rows],[v for _,v in rows]
+
+def _ws_rl(dates,closes,comp,cost=0.0005):
+    """Q-learning with punishments: losses, swings, drawdown growth and trading all cost reward."""
+    acts=(0.0,0.5,1.0)
+    def feats(c):
+        out=[0]*len(c); rv=[0.0]*len(c)
+        for t in range(22,len(c)): rv[t]=sum(math.log(c[i]/c[i-1])**2 for i in range(t-21,t+1))
+        for t in range(252,len(c)):
+            ma=sum(c[t-199:t+1])/200; dd=c[t]/max(c[t-251:t+1])-1
+            out[t]=((c[t]/ma-1>0.03)+(c[t]/ma-1>-0.03), (dd>-0.05)+(dd>-0.15)), rv[t]
+        return out
+    def train(dc,cc,cut,lam,eps=25):
+        end=bisect.bisect_left(dc,cut)-1; F=feats(cc[:end+1]); rvs=sorted(f[1] for f in F[252:]); q1,q2,q3,q4=[rvs[len(rvs)*i//5] for i in (1,2,3,4)]
+        S=lambda t,h: (F[t][0],bisect.bisect(( q1,q2,q3,q4),F[t][1]),h); Q={}; qq=lambda s:Q.setdefault(s,[0.0,0.0,0.0]); rng=random.Random(5)
+        for ep in range(eps):
+            h=2; eq=peak=1.0; e=max(0.02,0.3*(1-ep/eps))
+            for t in range(252,end):
+                s=S(t,h); a=rng.randrange(3) if rng.random()<e else max(range(3),key=qq(s).__getitem__)
+                g=acts[a]*(cc[t+1]/cc[t]-1); old=1-eq/peak; eq*=1+g-cost*abs(acts[a]-acts[h]); peak=max(peak,eq); new=1-eq/peak
+                rew=g-cost*abs(acts[a]-acts[h])-lam*(g*g+max(0.0,new-old))
+                qq(s)[a]+=0.03*(rew+0.9*max(qq(S(t+1,a)))-qq(s)[a]); h=a
+        return Q,q1,q2,q3,q4
+    def test(Q,thr,start,end):
+        F=feats(closes); c=closes; h=2; eq=peak=1.0; dd=0.0
+        for t in range(max(start,252),end-1):
+            s=(F[t][0],bisect.bisect(thr,F[t][1]),h); v=Q.get(s,[0,0,0]); a=max(range(3),key=v.__getitem__) if any(v) else 2
+            eq*=1+acts[a]*(c[t+1]/c[t]-1)-cost*abs(acts[a]-acts[h]); h=a; peak=max(peak,eq); dd=max(dd,1-eq/peak)
+        hold=closes[end-1]/closes[start]-1
+        pk=0; hd=0
+        for v in closes[start:end]: pk=max(pk,v); hd=max(hd,1-v/pk)
+        return {"return":eq-1,"max_drawdown":dd,"hold_return":hold,"hold_drawdown":hd,"now":acts[h]}
+    out={}
+    for name,cut,start,end in (("crisis","2020-01-01",bisect.bisect_left(dates,"2020-01-01"),bisect.bisect_left(dates,"2023-01-01")),("recent",dates[len(dates)-504],len(dates)-504,len(dates))):
+        vs=start-504; pick=None
+        for lam in (0.1,0.5,1.0,3.0):
+            Q,*thr=train(comp[0],comp[1],dates[vs],lam); r=test(Q,tuple(thr),vs,start); sc=r["return"]-0.5*r["max_drawdown"]
+            if pick is None or sc>pick[0]: pick=(sc,lam)
+        Q,*thr=train(comp[0],comp[1],cut,pick[1]); out[name]=test(Q,tuple(thr),start,end); out[name]["penalty"]=pick[1]
+    return out
+
+def _ws_extra(y,closes,dates,cfg):
+    r=[v[0] for v in y]; N=len(y); p,window,ridge=cfg
+    w,a,b=_ws_garch(r,N-504); s=[]; cur=sum(x*x for x in r[:250])/250; ew=cur; E=[]
+    for x in r:
+        cur=w+a*x*x+b*cur; s.append(cur); ew=0.94*ew+0.06*x*x; E.append(ew)
+    def garch(t):
+        h=s[t-1]; tot=0.0
+        for _ in range(5): tot+=h; h=w+(a+b)*h
+        return math.log(tot/5+0.01)
+    fit=range(N-504-2520,N-1012)
+    gbt=_ws_gbt([_ws_feat(y,t) for t in fit],[y[t+4][1] for t in fit])
+    lv=[v[1] for v in y]; level=lv[0]; K=[]
+    for v in lv:
+        level+=0.12*(v-level); K.append(level)
+    comp=_ws_comp(); dts=dates[22:]; gru=_ws_gru(y,dts,comp,N)
+    rows=[]; B=None
+    for k,t in enumerate(range(N-1008,N-5,5)):
+        if k%25==0: B=_var_fit(y,t,p,window,ridge)
+        rows.append((t,{"MIRA VAR":_var_path(B,y[t-p:t],p,5)[-1][1],"GARCH(1,1)":garch(t),"EWMA":math.log(E[t-1]+0.01),"22-day average":y[t-1][2],"Boosted trees":gbt(_ws_feat(y,t)),"Kalman filter":K[t-1]},y[t+4][1]))
+        if gru: rows[-1][1]["Neural net (GRU)"]=gru["predict"](t)
+        m=rows[-1][1]; m["Blend"]=(m["MIRA VAR"]+m["GARCH(1,1)"]+m["Boosted trees"])/3
+    cal=[q for q in rows if q[0]+4<N-504]; test=[q for q in rows if q[0]>=N-504]
+    bench=[]
+    for name in cal[0][1]:
+        # same bias correction for every method, learned only on the earlier period
+        bias=sum(q[2]-q[1][name] for q in cal)/len(cal)
+        bench.append({"name":name,"mse":sum((q[1][name]+bias-q[2])**2 for q in test)/len(test)})
+    bias=sum(q[2]-q[1]["MIRA VAR"] for q in cal)/len(cal)
+    res=sorted(abs(q[1]["MIRA VAR"]+bias-q[2]) for q in cal); half=res[min(len(res)-1,math.ceil(0.9*(len(res)+1))-1)]
+    vol=lambda v: math.sqrt(math.exp(v)*252)
+    series=[{"date":dates[q[0]+22],"actual":vol(q[2]),"forecast":vol(q[1]["MIRA VAR"]+bias),"low":vol(q[1]["MIRA VAR"]+bias-half),"high":vol(q[1]["MIRA VAR"]+bias+half)} for q in test]
+    cover=sum(abs(q[1]["MIRA VAR"]+bias-q[2])<=half for q in test)/len(test)
+    B=_var_fit(y,N,p,window,ridge); now=_var_path(B,y,p,5)[-1][1]+bias
+    up=down=flat=0
+    for t in range(max(22,len(closes)-2520),len(closes)-21):
+        sd=math.sqrt(sum(math.log(closes[i]/closes[i-1])**2 for i in range(t-21,t+1))/22*21)
+        for i in range(t+1,t+22):
+            m=math.log(closes[i]/closes[t])
+            if m>=2*sd: up+=1; break
+            if m<=-2*sd: down+=1; break
+        else: flat+=1
+    total=up+down+flat
+    z=sorted(r[i]/math.sqrt(s[i-1]) for i in range(N-2520,N)); tail=z[:len(z)//20]
+    cvar=-sum(tail)/len(tail)*math.sqrt(math.exp(now))
+    ref=sorted(r[-2583:-63]); cuts=[ref[len(ref)*i//10] for i in range(1,10)]
+    share=lambda d:[max(0.5,sum(bisect.bisect(cuts,v)==k for v in d))/len(d) for k in range(10)]
+    psi=sum((c-e)*math.log(c/e) for c,e in zip(share(r[-63:]),share(ref)))
+    regime=_ws_hmm(r[-2520:]); trips=[n for n,hit in (("data drift",psi>=0.25),("turbulent regime",regime["turbulent_probability"]>0.8),("forecast volatility above 35%",vol(now)>35)) if hit]
+    exposure=min(1.0,2.0/cvar)*0.5**len(trips)
+    return {"cpcv":_ws_cpcv(y),"rl":_ws_rl(dates,closes,comp),"data":{"nasdaq100_rows":len(closes),"nasdaq100_from":dates[0],"composite_rows":len(comp[0]),"composite_from":comp[0][0],"gru":None if not gru else {"hidden":gru["hidden"],"samples":gru["samples"],"from":gru["first_date"]}},"breaker":{"tripped":trips,"exposure":exposure},"benchmarks":bench,"series":series,"interval":{"low":vol(now-half),"mid":vol(now),"high":vol(now+half),"coverage":cover},
+      "regime":regime,"fracdiff":_ws_fracdiff(closes),"barrier":{"up":up/total,"down":down/total,"time":flat/total},
+      "risk":{"cvar_1d_pct":cvar,"max_exposure":min(1.0,2.0/cvar),"daily_loss_limit_pct":2.0},"drift":{"psi":psi,"status":"stable" if psi<0.1 else "watch" if psi<0.25 else "drifting"},
+      "garch":{"alpha":a,"beta":b}}
+
+def var_status():
+    with VAR_LOCK:
+        if not VAR_STATE["running"] and time.time()-VAR_STATE["at"]>43200:
+            VAR_STATE["running"]=True; threading.Thread(target=_var_run,daemon=True).start()
+    return dict(VAR_STATE)
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,directory=str(ROOT),**kwargs)
@@ -4260,6 +4597,10 @@ class Handler(SimpleHTTPRequestHandler):
         if path=="/api/facts":
             try: body=json.dumps({"facts":mira_facts(private=not public)}).encode()
             except Exception as exc: body=json.dumps({"facts":"","error":str(exc)[:150]}).encode()
+            self.send_response(200);self.send_header("Content-Type","application/json; charset=utf-8");self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+            return
+        if path=="/api/var":
+            body=json.dumps(var_status()).encode()
             self.send_response(200);self.send_header("Content-Type","application/json; charset=utf-8");self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
             return
         if path=="/api/health":

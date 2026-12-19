@@ -649,5 +649,24 @@ load();
 })();
 </script>
 <script>(function(){const $=id=>document.getElementById(id);async function refreshMiraLearning(){try{const r=await fetch('/api/learning',{cache:'no-store'});if(!r.ok)throw Error('Learning status unavailable');const d=await r.json();$('mlState').textContent=d.training_running?'MODEL TRAINING':(Number(d.predictions_graded||0)>0?'OUTCOMES GRADED · MONITORING':(d.enabled?'NO GRADED OUTCOMES':'OFFLINE'));$('mlEvents').textContent=Number(d.events_total||0).toLocaleString();$('mlGraded').textContent=Number(d.predictions_graded||0).toLocaleString();$('mlPending').textContent=Number(d.predictions_pending||0).toLocaleString();$('mlTrained').textContent=d.model_trained_through||'Not trained';$('mlSources').replaceChildren();(d.sources||[]).forEach(x=>{const e=document.createElement('span');e.textContent=x.source+': '+x.events+' · '+(x.last_seen||'');$('mlSources').append(e)});const ev=d.event_learning||{},em=ev.model||{};$('mlEventCaptured').textContent=Number(ev.captured_events||0).toLocaleString();$('mlEventLabels').textContent=Number(ev.outcomes_graded||0).toLocaleString();$('mlEventPending').textContent=Number(ev.outcomes_pending||0).toLocaleString();$('mlEventModelStatus').textContent=!ev.enabled?'OFF':(em.status==='shadow_evaluated'?'SHADOW TESTED':'COLLECTING');let eventText=(ev.enabled?(em.message||ev.runtime?.message||'No event-model run yet.'):(ev.runtime?.message||em.message||'No event-model run yet.'))+' V1 uses keyword-count news cues, filing form/description, accession-matched SEC XBRL ratios and lagged prices; it does not read full filing text. The challenger is shadow-only and never changes the live call.';if(em.news_filings_plus_price&&em.price_only_baseline){const n=em.news_filings_plus_price,p=em.price_only_baseline;eventText+=' Purged walk-forward windows ('+Number(em.walk_forward_window_count||0)+' folds; n='+Number(n.n||0)+', '+Number(em.holdout_dates||0)+' dates, '+Number(em.holdout_symbols||0)+' symbols): event+price accuracy '+(100*Number(n.accuracy||0)).toFixed(1)+'%, balanced '+(n.balanced_accuracy==null?'n/a':(100*Number(n.balanced_accuracy)).toFixed(1)+'%')+', price-only '+(100*Number(p.accuracy||0)).toFixed(1)+'%, training-majority '+(100*Number((em.training_majority_baseline||{}).accuracy||0)).toFixed(1)+'%; Brier '+Number(n.brier||0).toFixed(4)+' vs '+Number(p.brier||0).toFixed(4)+'; AUC '+(n.auc==null?'n/a':Number(n.auc).toFixed(3))+' vs '+(p.auc==null?'n/a':Number(p.auc).toFixed(3))+'.'}$('mlEventModel').textContent=eventText;$('mlPolicy').textContent=d.learning_policy+' '+d.continuous_compute_note}catch(e){$('mlState').textContent='STATUS UNAVAILABLE';$('mlPolicy').textContent=e.message}}refreshMiraLearning();setInterval(refreshMiraLearning,30000)})();</script>
+<style>
+@media(max-width:760px){html,body{overflow-x:hidden}img,canvas{max-width:100%}table{display:block;overflow-x:auto}
+input,select,textarea{font-size:16px!important;max-width:100%}button{min-height:44px}
+.rail nav{display:flex;overflow-x:auto}.cards,.lineStats{grid-template-columns:repeat(2,minmax(0,1fr))!important}
+.agent,.grid2,.charts,.netgrid{grid-template-columns:minmax(0,1fr)!important}}
+@media(max-width:380px){.cards,.lineStats{grid-template-columns:1fr!important}}
+#varbox{margin:12px;padding:14px;border:1px solid #24504d;border-radius:11px;background:#0d1725;color:#e6edf7;font:13px/1.6 system-ui;overflow-wrap:anywhere}
+</style>
+<div id="varbox"><b>VECTOR AUTOREGRESSION · SELF-TUNING</b><div id="varout">Fitting…</div></div>
+<script>
+(function poll(){fetch('/api/var').then(r=>r.json()).then(s=>{const o=document.getElementById('varout'),x=s.result;
+if(!x){o.textContent=s.error||'Fitting and testing models, this can take a few minutes…';if(!s.error)setTimeout(poll,10000);return}
+const h=x.holdout,pc=v=>(v*100).toFixed(1)+'%';
+o.innerText=`As of ${x.as_of} · VAR(${x.lags}), ${x.window}-day window
+5-day volatility forecast: ${x.forecast_vol_annual_pct.toFixed(1)}% a year
+Chance of an 8% drop within 21 days: ${pc(x.drop8_in_21d_probability)} (simulated, uncalibrated)
+Unseen-data volatility error vs naive forecast: ${pc(h.skill)} better
+Direction hit rate: ${pc(h.direction_hit)} vs always-up ${pc(h.always_up_hit)}`}).catch(()=>setTimeout(poll,15000))})();
+</script>
 <script src="/mira-extras.js" defer></script></body>
 </html>
