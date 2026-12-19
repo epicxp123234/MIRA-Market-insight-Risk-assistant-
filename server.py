@@ -4285,6 +4285,8 @@ def _var_run():
         vol=math.sqrt(math.exp(_var_path(B,y,p,5)[-1][1])*252)
         VAR_STATE["result"]={"as_of":dates[-1],"lags":p,"window":window,"ridge":ridge,"promoted":promoted,"candidates":len(tried),"holdout":holdout,"forecast_vol_annual_pct":vol,"drop8_in_21d_probability":hits/sims,"note":"Research estimate. The drop probability is simulated and not yet calibrated."}
         VAR_STATE["result"].update(_ws_extra(y,closes[:],dates,champ))
+        cal=_ws_calib(y,champ); R=VAR_STATE["result"]; R["calibration"]={k:v for k,v in cal.items() if k!="final"}; R["drop8_calibrated"]=cal["final"](R["drop8_in_21d_probability"])
+        _audit({"at":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()),"as_of":R["as_of"],"model":"VAR(%d) window %d"%(p,window),"vol_forecast_pct":R["forecast_vol_annual_pct"],"drop8_raw":R["drop8_in_21d_probability"],"drop8_calibrated":R["drop8_calibrated"],"turbulent":R["regime"]["turbulent_probability"],"breaker":R["breaker"]["tripped"]})
         VAR_STATE["error"]=None
     except Exception as exc:
         VAR_STATE["error"]=str(exc)[:200]
@@ -4473,11 +4475,25 @@ def _ws_rl(dates,closes,comp,cost=0.0005):
         return {"return":eq-1,"max_drawdown":dd,"hold_return":hold,"hold_drawdown":hd,"now":acts[h]}
     out={}
     for name,cut,start,end in (("crisis","2020-01-01",bisect.bisect_left(dates,"2020-01-01"),bisect.bisect_left(dates,"2023-01-01")),("recent",dates[len(dates)-504],len(dates)-504,len(dates))):
-        vs=start-504; pick=None
-        for lam in (0.1,0.5,1.0,3.0):
-            Q,*thr=train(comp[0],comp[1],dates[vs],lam); r=test(Q,tuple(thr),vs,start); sc=r["return"]-0.5*r["max_drawdown"]
-            if pick is None or sc>pick[0]: pick=(sc,lam)
-        Q,*thr=train(comp[0],comp[1],cut,pick[1]); out[name]=test(Q,tuple(thr),start,end); out[name]["penalty"]=pick[1]
+        out[name]={}
+        for tier,lam in (("Conservative",3.0),("Balanced",0.5),("Growth",0.1)):
+            Q,*thr=train(comp[0],comp[1],cut,lam); out[name][tier]=test(Q,tuple(thr),start,end)
+    return out
+
+def _ws_voltarget(dates,closes,cost=0.0005):
+    """Risk budget: hold min(100%, target volatility / forecast volatility). Forecast uses only past days."""
+    out={}
+    for name,start,end in (("crisis",bisect.bisect_left(dates,"2020-01-01"),bisect.bisect_left(dates,"2023-01-01")),("recent",len(dates)-504,len(dates))):
+        out[name]={}
+        for tier,target in (("Conservative",0.08),("Balanced",0.12),("Growth",0.18)):
+            ew=sum(math.log(closes[i]/closes[i-1])**2 for i in range(start-30,start))/30; eq=peak=1.0; dd=0.0; e0=1.0
+            for t in range(start,end-1):
+                e=min(1.0,target/max(1e-6,math.sqrt(ew*252))); g=math.log(closes[t+1]/closes[t])
+                eq*=1+e*(closes[t+1]/closes[t]-1)-cost*abs(e-e0); e0=e; peak=max(peak,eq); dd=max(dd,1-eq/peak)
+                ew=0.94*ew+0.06*(math.log(closes[t]/closes[t-1]))**2
+            pk=hd=0.0
+            for v in closes[start:end]: pk=max(pk,v); hd=max(hd,1-v/pk)
+            out[name][tier]={"return":eq-1,"max_drawdown":dd,"hold_return":closes[end-1]/closes[start]-1,"hold_drawdown":hd,"exposure_now":e0}
     return out
 
 def _ws_extra(y,closes,dates,cfg):
@@ -4529,10 +4545,71 @@ def _ws_extra(y,closes,dates,cfg):
     psi=sum((c-e)*math.log(c/e) for c,e in zip(share(r[-63:]),share(ref)))
     regime=_ws_hmm(r[-2520:]); trips=[n for n,hit in (("data drift",psi>=0.25),("turbulent regime",regime["turbulent_probability"]>0.8),("forecast volatility above 35%",vol(now)>35)) if hit]
     exposure=min(1.0,2.0/cvar)*0.5**len(trips)
-    return {"cpcv":_ws_cpcv(y),"rl":_ws_rl(dates,closes,comp),"data":{"nasdaq100_rows":len(closes),"nasdaq100_from":dates[0],"composite_rows":len(comp[0]),"composite_from":comp[0][0],"gru":None if not gru else {"hidden":gru["hidden"],"samples":gru["samples"],"from":gru["first_date"]}},"breaker":{"tripped":trips,"exposure":exposure},"benchmarks":bench,"series":series,"interval":{"low":vol(now-half),"mid":vol(now),"high":vol(now+half),"coverage":cover},
+    return {"cpcv":_ws_cpcv(y),"rl":_ws_rl(dates,closes,comp),"vt":_ws_voltarget(dates,closes),"data":{"nasdaq100_rows":len(closes),"nasdaq100_from":dates[0],"composite_rows":len(comp[0]),"composite_from":comp[0][0],"gru":None if not gru else {"hidden":gru["hidden"],"samples":gru["samples"],"from":gru["first_date"]}},"breaker":{"tripped":trips,"exposure":exposure},"benchmarks":bench,"series":series,"interval":{"low":vol(now-half),"mid":vol(now),"high":vol(now+half),"coverage":cover},
       "regime":regime,"fracdiff":_ws_fracdiff(closes),"barrier":{"up":up/total,"down":down/total,"time":flat/total},
       "risk":{"cvar_1d_pct":cvar,"max_exposure":min(1.0,2.0/cvar),"daily_loss_limit_pct":2.0},"drift":{"psi":psi,"status":"stable" if psi<0.1 else "watch" if psi<0.25 else "drifting"},
       "garch":{"alpha":a,"beta":b}}
+
+def _ws_platt(P,O):
+    a,b=1.0,0.0; lg=lambda p:math.log(min(0.995,max(0.005,p))/(1-min(0.995,max(0.005,p))))
+    X=[lg(p) for p in P]
+    for _ in range(50):
+        q=[1/(1+math.exp(-(a*x+b))) for x in X]; g0=sum((qq-o)*x for qq,o,x in zip(q,O,X))+0.01*(a-1); g1=sum(qq-o for qq,o in zip(q,O))
+        h00=sum(qq*(1-qq)*x*x for qq,x in zip(q,X))+0.01; h01=sum(qq*(1-qq)*x for qq,x in zip(q,X)); h11=sum(qq*(1-qq) for qq in q)+1e-6
+        det=h00*h11-h01*h01
+        if abs(det)<1e-9: break
+        a-=(h11*g0-h01*g1)/det; b-=(h00*g1-h01*g0)/det
+    return a,b,lambda p:1/(1+math.exp(-(a*lg(p)+b)))
+
+def _ws_calib(y,cfg):
+    """Walk-forward 21-day crash probabilities, then Platt scaling, scored on later unseen dates."""
+    p,window,ridge=cfg; N=len(y); window=min(window,1260); pairs=[]; B=None; rng=random.Random(11)
+    for k,t in enumerate(range(N-2100,N-21,21)):
+        if k%5==0: B=_var_fit(y,t,p,window,ridge)
+        res=[]
+        for u in range(max(p+1,t-window),t):
+            e=[m-n for m,n in zip(y[u],_var_step(B,_var_x(y,u,p)))]; e[0]/=math.exp(y[u-1][1]/2); res.append(e)
+        hits=0
+        for _ in range(120):
+            tot=[0.0,0.0]
+            def shock(st,mean,prev):
+                e=rng.choice(res); v=[mean[0]+e[0]*math.exp(prev[1]/2),max(-4.0,min(5.0,mean[1]+e[1])),max(-4.0,min(5.0,mean[2]+e[2]))]
+                tot[0]+=v[0]; tot[1]=min(tot[1],tot[0]); return v
+            _var_path(B,y[t-p:t],p,21,shock); hits+=tot[1]<=100*math.log(0.92)
+        cum=m=0.0
+        for v in y[t:t+21]: cum+=v[0]; m=min(m,cum)
+        pairs.append((hits/120,1.0 if m<=100*math.log(0.92) else 0.0))
+    cut=int(len(pairs)*0.6); fa,fb,f=_ws_platt([q[0] for q in pairs[:cut]],[q[1] for q in pairs[:cut]]); test=pairs[cut:]
+    brier=lambda g:sum((g(q[0])-q[1])**2 for q in test)/len(test); base=sum(q[1] for q in pairs[:cut])/cut
+    a,b,final=_ws_platt([q[0] for q in pairs],[q[1] for q in pairs])
+    return {"final":final,"samples":len(pairs),"crashes":int(sum(q[1] for q in pairs)),"brier_raw":brier(lambda p:p),"brier_calibrated":brier(f),"brier_base_rate":brier(lambda p:base),"scale":a,"shift":b}
+
+def _audit(rec):
+    try:
+        LEARN_DIR.mkdir(parents=True,exist_ok=True)
+        with (LEARN_DIR/"audit_log.jsonl").open("a") as fh: fh.write(json.dumps(rec)+"\n")
+    except Exception: pass
+
+def audit_tail():
+    try: return [json.loads(l) for l in (LEARN_DIR/"audit_log.jsonl").read_text().splitlines()[-100:]]
+    except Exception: return []
+
+def _analyze_csv(text):
+    rows=[]
+    for line in str(text).splitlines():
+        f=re.split(r"[,;\t]",line.strip())
+        try: rows.append((f[0].strip().strip('"'),float(f[1])))
+        except (ValueError,IndexError): pass
+    if rows and rows[0][0]>rows[-1][0]: rows.reverse()
+    if not 300<=len(rows)<=20000 or min(v for _,v in rows)<=0: raise ValueError("Upload 300 to 20,000 rows of date,close with positive prices.")
+    d=[a for a,_ in rows]; c=[v for _,v in rows]; y=_var_series(c); N=len(y); B=_var_fit(y,N,5,1260,0.1)
+    r=[v[0] for v in y]; ew=sum(x*x for x in r[:30])/30; z=[]
+    for x in r: z.append(x/math.sqrt(ew)); ew=0.94*ew+0.06*x*x
+    tail=sorted(z[30:])[:max(1,len(z[30:])//20)]; fvol=math.sqrt(math.exp(_var_path(B,y,5,5)[-1][1]))
+    pk=dd=0.0
+    for v in c: pk=max(pk,v); dd=max(dd,1-v/pk)
+    return {"rows":len(c),"from":d[0],"to":d[-1],"forecast_vol_annual_pct":fvol*math.sqrt(252),"realized_vol_1y_pct":math.sqrt(sum(x*x for x in r[-252:])/len(r[-252:])*252),
+        "regime":_ws_hmm(r[-1260:]),"cvar_1d_pct":-sum(tail)/len(tail)*fvol,"max_drawdown_pct":dd*100,"worst_day_pct":min(r),"note":"Uncorrected research estimate from your prices only."}
 
 def var_status():
     with VAR_LOCK:
@@ -4597,6 +4674,10 @@ class Handler(SimpleHTTPRequestHandler):
         if path=="/api/facts":
             try: body=json.dumps({"facts":mira_facts(private=not public)}).encode()
             except Exception as exc: body=json.dumps({"facts":"","error":str(exc)[:150]}).encode()
+            self.send_response(200);self.send_header("Content-Type","application/json; charset=utf-8");self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+            return
+        if path=="/api/audit":
+            body=json.dumps(audit_tail()).encode()
             self.send_response(200);self.send_header("Content-Type","application/json; charset=utf-8");self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
             return
         if path=="/api/var":
@@ -4704,10 +4785,11 @@ class Handler(SimpleHTTPRequestHandler):
             if is_public_request(self):
                 # Only shared read-only APIs and authenticated personal-workspace actions are public.
                 # Shared model, provider-key, and paper-trading writes remain owner-only.
-                if path not in ("/api/theses","/api/portfolio","/api/workspace/migrate","/api/broker/connect","/api/broker/sync","/api/broker/disconnect","/api/auth/signup","/api/auth/token","/api/auth/verify","/api/auth/logout"):
+                if path not in ("/api/analyze","/api/theses","/api/portfolio","/api/workspace/migrate","/api/broker/connect","/api/broker/sync","/api/broker/disconnect","/api/auth/signup","/api/auth/token","/api/auth/verify","/api/auth/logout"):
                     if path in ("/api/agent","/api/model/train","/api/nasdaq","/api/brain","/api/train","/api/scan","/api/market-data/config","/api/paper-trade/toggle","/api/paper-trade/config","/api/overnight","/api/target","/api/paper-trade/sync") and not ADMIN_TOKEN:
                         raise PermissionError("Owner controls are disabled on this deployment. Set MIRA_ADMIN_TOKEN in the hosting environment before using them remotely.")
                     raise PermissionError("This control is owner-only. Enter the configured MIRA_ADMIN_TOKEN to use it remotely.")
+                if path=="/api/analyze" and not rate_ok(self,"analyze",6): raise PermissionError("Analysis limit reached. Please wait a minute.")
                 if path in ("/api/theses","/api/portfolio") and not rate_ok(self,"workspace-write",20): raise PermissionError("Workspace write limit reached. Please wait a minute.")
                 if path=="/api/workspace/migrate" and not rate_ok(self,"workspace-migrate",2): raise PermissionError("Workspace import is rate limited; try again later.")
                 auth_limits={"/api/auth/signup":("auth-signup",5),"/api/auth/token":("auth-token",12),"/api/auth/verify":("auth-verify",5),"/api/auth/logout":("auth-logout",10)}
@@ -4716,6 +4798,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if not rate_ok(self,bucket,limit): raise PermissionError("Too many account requests. Wait a minute and try again.")
             if path in ("/api/auth/signup","/api/auth/token","/api/auth/verify","/api/auth/logout"):
                 code,result=_supabase_auth_proxy(path,urlsplit(self.path).query,payload,self.headers.get("Authorization",""))
+            elif path=="/api/analyze": result=_analyze_csv(payload.get("csv",""))
             elif path=="/api/workspace/migrate": result=_migrate_browser_workspace(_workspace(self),payload.get("workspace_id"))
             elif path=="/api/theses":
                 ws=_workspace(self)
